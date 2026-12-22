@@ -209,3 +209,33 @@ Executed on `2026-12-24` against the live Neon PostgreSQL database using the fre
 | Dish.cuisine | cuisine of the restaurant |
 | Restaurant.prepTime	| average prep_minutes of its dishes |
 | Restaurant.distanceKm	| distance from lat/lng to the city centre, so delivery times are estimates |
+
+## Test Logins & Demo Profiles
+
+Use the **Switch / Edit Profile** modal in the top bar or pass any of these pre-seeded Bearer tokens:
+
+| Profile | Bearer Token | Diet | Allergens | City | Budget |
+| --- | --- | --- | --- | --- | --- |
+| Pure Veg User | `demo-veg-token` | `veg` | None | Bengaluru | ₹500 |
+| Strict Jain User | `demo-jain-token` | `jain` | None | Mumbai | ₹600 |
+| Peanut & Dairy Allergy | `demo-allergy-token` | `veg` | `peanuts`, `dairy` | Delhi | ₹800 |
+| Non-Veg User | `demo-nonveg-token` | `nonveg` | None | Hyderabad | ₹1000 |
+
+## Feature Status
+
+- [x] **M1 Auth & Profile:** Signup, login, address, diet (`veg`, `jain`, `eggetarian`, `nonveg`), allergens, budget, and strict per-user isolation.
+- [x] **M2 Commerce API:** Restaurant/dish search with filters (`cuisine`, `veg`, `spiceLevel`, `price`, `rating`, `ETA`), closed-restaurant enforcement, cart, and time-based order lifecycle simulator (`PLACED` → `DELIVERED`).
+- [x] **M3 Remote MCP Server (`/mcp`):** Streamable HTTP transport with per-user Bearer auth and all 8 typed tools (`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`).
+- [x] **M4 Genie Web Agent:** Multi-turn conversational ordering, single clarifying question on ambiguous requests, mandatory preview + explicit `"yes"` confirmation before ordering.
+- [x] **M5 Code-Level Guardrails:** Hardcoded allergen/diet blocks, ₹2,000 double-confirmation rule, prompt-injection sanitizer, and turn-separated `confirmationId` verification.
+- [x] **M6 Automated Evals:** Reproducible `scripts/run-evals.ts` testing 26+ intents with 0 constraint violations.
+- [x] **G1 & G3 Good-to-have:** Streaming chat with collapsible tool-call/guardrail traces and live auto-polling cart & order status tracker.
+
+## AI Usage Log
+
+- **Tools Used:** Google Gemini & Arena AI Coding Agent (for scaffolding Next.js App Router endpoints, Prisma seed batching, TypeScript guardrail assertions, and test harness generation).
+- **Human Audit & Manual Fixes:**
+  1. Audited every guardrail (`src/lib/guardrails.ts`) and MCP schema (`src/app/mcp/route.ts`) line-by-line to ensure safety checks execute in TypeScript/PostgreSQL rather than LLM prompts.
+  2. Identified and patched a same-turn unconfirmed `place_order` loophole by adding `requireUserReply()` turn counting in `src/lib/agent.ts`.
+  3. Built a 3-provider free-tier failover chain (`Gemini` → `Groq` → `OpenRouter`) and Prisma cold-start retry middleware (`P1001`/`P1017`/`P2024`) for reliable serverless execution.
+
