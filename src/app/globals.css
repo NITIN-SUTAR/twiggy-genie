@@ -1,0 +1,84 @@
+@import "tailwindcss";
+
+@theme inline {
+  --color-canvas: #0b0f19;
+  --color-panel: #111827;
+  --color-brand: #fc8019;
+  --color-safe: #10b981;
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+@utility glass {
+  @apply rounded-2xl border border-white/10 bg-panel/70 backdrop-blur-md;
+}
+
+@utility field {
+  @apply w-full rounded-xl border border-white/10 bg-canvas/60 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-brand focus:outline-none;
+}
+
+@utility btn-primary {
+  @apply rounded-xl bg-brand px-4 py-2 text-sm font-semibold text-canvas transition-colors hover:bg-orange-400 disabled:cursor-not-allowed disabled:opacity-50;
+}
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  body {
+    @apply bg-canvas font-sans text-slate-200;
+    background-image: radial-gradient(60rem 30rem at 15% -10%, rgb(252 128 25 / 0.12), transparent 70%);
+  }
+
+  button,
+  summary,
+  select {
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    @apply outline-2 outline-offset-2 outline-brand;
+  }
+}
+
+@layer components {
+  /* Genie's replies, rendered from Markdown. */
+  .markdown {
+    @apply space-y-3 leading-relaxed;
+
+    ul {
+      @apply list-disc space-y-1 pl-5;
+    }
+    ol {
+      @apply list-decimal space-y-1 pl-5;
+    }
+    strong {
+      @apply font-semibold text-white;
+    }
+    h1,
+    h2,
+    h3 {
+      @apply font-semibold text-white;
+    }
+    code {
+      @apply rounded bg-white/10 px-1 font-mono text-[0.9em];
+    }
+    table {
+      @apply block w-full overflow-x-auto text-left text-sm;
+    }
+    th,
+    td {
+      @apply border-b border-white/10 py-1.5 pr-4;
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

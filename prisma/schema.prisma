@@ -1,0 +1,84 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id        String     @id @default(cuid())
+  email     String?    @unique
+  password  String? // scrypt hash, never plain text
+  name      String?
+  token     String     @unique
+  diet      String     @default("veg") // "veg" | "jain" | "eggetarian" | "nonveg"
+  allergens String[]
+  city      String     @default("Bengaluru")
+  budget    Int        @default(500)
+  address   String     @default("123 MG Road, Bengaluru")
+  createdAt DateTime   @default(now())
+  cart      CartItem[]
+  orders    Order[]
+}
+
+model Restaurant {
+  id          String  @id
+  name        String
+  cuisine     String
+  city        String
+  rating      Float
+  prepTime    Int
+  distanceKm  Float   @default(3.0)
+  isOpen      Boolean @default(true)
+  description String
+  dishes      Dish[]
+}
+
+model Dish {
+  id           String     @id
+  restaurantId String
+  restaurant   Restaurant @relation(fields: [restaurantId], references: [id])
+  name         String
+  description  String?
+  cuisine      String
+  diet         String // "veg" | "nonveg" | "eggetarian"
+  isJain       Boolean    @default(false)
+  spiceLevel   String // "mild" | "medium" | "spicy"
+  allergens    String[]
+  price        Float
+  prepTime     Int
+  rating       Float
+  cartItems    CartItem[]
+}
+
+model CartItem {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  dishId    String
+  dish      Dish     @relation(fields: [dishId], references: [id])
+  quantity  Int      @default(1)
+  createdAt DateTime @default(now())
+
+  @@unique([userId, dishId])
+}
+
+model OrderConfirmation {
+  id        String   @id @default(cuid())
+  userId    String
+  total     Float
+  expiresAt DateTime
+  used      Boolean  @default(false)
+}
+
+model Order {
+  id          String   @id @default(cuid())
+  userId      String
+  user        User     @relation(fields: [userId], references: [id])
+  items       Json
+  totalAmount Float
+  status      String   @default("PLACED") // PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED -> CANCELLED
+  createdAt   DateTime @default(now())
+}
