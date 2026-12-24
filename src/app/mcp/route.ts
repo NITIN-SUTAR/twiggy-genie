@@ -4,6 +4,8 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { getUserFromRequest } from "@/lib/auth";
 import { COMMERCE_TOOLS, toPublicMessage, type CommerceTool } from "@/lib/commerce-tools";
 
+export const maxDuration = 60;
+
 /** Every tool is bound to the authenticated user; no tool accepts a user id. */
 function createServer(userId: string): McpServer {
   const server = new McpServer({ name: "twiggy-genie", version: "1.0.0" });

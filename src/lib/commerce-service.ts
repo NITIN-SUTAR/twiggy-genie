@@ -193,7 +193,7 @@ export async function searchRestaurants(userId: string, params: SearchParams = {
     include: { dishes: { where: dishFilter, orderBy: [{ rating: "desc" }, { id: "asc" }] } },
   });
 
-  return restaurants
+  const results = restaurants
     .filter((r) => maxEta === undefined || etaMinutes(r) <= maxEta)
     .map((r) => {
       const named = query ? r.dishes.filter((d) => d.name.toLowerCase().includes(query.toLowerCase())) : [];
@@ -216,6 +216,21 @@ export async function searchRestaurants(userId: string, params: SearchParams = {
         a.id.localeCompare(b.id),
     )
     .slice(0, MAX_RESTAURANTS);
+
+  let hint: string | null = null;
+  if (results.length === 0) {
+    const filters: string[] = [];
+    if (maxEta !== undefined) filters.push(`maxEta: ${maxEta} mins`);
+    if (spiceLevel) filters.push(`spiceLevel: ${spiceLevel}`);
+    if (query) filters.push(`query: "${query}"`);
+    if (cuisine) filters.push(`cuisine: ${cuisine}`);
+    if (minRating !== undefined) filters.push(`minRating: ${minRating}`);
+    if (maxPrice !== undefined) filters.push(`maxPrice: ₹${maxPrice}`);
+    const filterText = filters.length > 0 ? ` with ${filters.join(", ")}` : "";
+    hint = `No open restaurants match all strict filters${filterText}. Do not retry with empty {}, inform the user politely and offer the closest alternatives.`;
+  }
+
+  return { results, hint };
 }
 
 export async function getMenu(userId: string, restaurantId: string) {

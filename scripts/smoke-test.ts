@@ -47,7 +47,7 @@ async function newUser(profile: unknown): Promise<string> {
 
 async function connect(token: string) {
   const client = new Client({ name: "smoke-test", version: "1.0.0" });
-  const handlers: Record<string, (req: Request) => Promise<Response>> = mcp;
+  const handlers = mcp as unknown as Record<string, (req: Request) => Promise<Response>>;
   await client.connect(
     new StreamableHTTPClientTransport(new URL("http://local.test/mcp"), {
       requestInit: { headers: { Authorization: `Bearer ${token}` } },

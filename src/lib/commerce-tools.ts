@@ -26,7 +26,18 @@ function defineTool<Schema extends z.ZodObject>(
   },
 ): CommerceTool {
   const { inputSchema, run } = definition;
-  return { ...definition, run: async (userId, input) => run(userId, inputSchema.parse(input)) };
+  return {
+    ...definition,
+    run: async (userId, input) => {
+      try {
+        return await run(userId, inputSchema.parse(input));
+      } catch (error) {
+        // Never let a tool throw an unhandled error that surfaces as INTERNAL_ERROR.
+        // Return the public-facing message as the tool result so the LLM can react.
+        return { error: toPublicMessage(error) };
+      }
+    },
+  };
 }
 
 const orderId = z.string().min(1).describe("Order id returned by place_order");

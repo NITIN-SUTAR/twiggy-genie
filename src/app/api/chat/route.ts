@@ -25,12 +25,12 @@ function isToolUseFailedError(error: unknown): boolean {
 /** Turns model and tool errors into text the user can act on. */
 function toChatError(error: unknown): string {
   const cause = RetryError.isInstance(error) ? error.lastError : error;
+  const message = cause instanceof Error ? cause.message : String(cause);
+  console.error(`Chat error: ${message}`);
   if (LoadAPIKeyError.isInstance(cause)) {
     return "Genie is not set up yet: GOOGLE_GENERATIVE_AI_API_KEY is missing on the server.";
   }
   if (APICallError.isInstance(cause)) {
-    // The full error object also contains the prompt with the user's address.
-    console.error(`Gemini error ${cause.statusCode}: ${cause.responseBody ?? cause.message}`);
     if (cause.statusCode === 429) return "Genie has reached the Gemini rate limit. Wait a minute and try again.";
     if (cause.statusCode === 400 || cause.statusCode === 401 || cause.statusCode === 403) {
       return "Gemini rejected the request. Check GOOGLE_GENERATIVE_AI_API_KEY and GEMINI_MODEL on the server.";
