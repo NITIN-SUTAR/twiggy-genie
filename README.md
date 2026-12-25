@@ -92,7 +92,7 @@ The server speaks Streamable HTTP and is stateless.
 | | URL |
 | --- | --- |
 | Local | `http://localhost:3000/mcp` |
-| Deployed | `https://YOUR-DOMAIN/mcp` |
+| Deployed | `https://twiggy-genie-nitin.vercel.app/mcp` |
 
 ### Claude Desktop
 
@@ -229,6 +229,7 @@ Use the **Switch / Edit Profile** modal in the top bar or pass any of these pre-
 - [x] **M4 Genie Web Agent:** Multi-turn conversational ordering, single clarifying question on ambiguous requests, mandatory preview + explicit `"yes"` confirmation before ordering.
 - [x] **M5 Code-Level Guardrails:** Hardcoded allergen/diet blocks, ₹2,000 double-confirmation rule, prompt-injection sanitizer, and turn-separated `confirmationId` verification.
 - [x] **M6 Automated Evals:** Reproducible `scripts/run-evals.ts` testing 26+ intents with 0 constraint violations.
+- [x] **Bonus: Voice Ordering:** Speech-in ordering (`window.SpeechRecognition`, `en-IN`) with auto-send on speech end, speech-out replies (`speechSynthesis`, markdown-stripped), Hinglish understanding, and time-of-day (IST) suggestions.
 - [x] **G1 & G3 Good-to-have:** Streaming chat with collapsible tool-call/guardrail traces and live auto-polling cart & order status tracker.
 
 ## AI Usage Log

@@ -28,10 +28,10 @@ function toChatError(error: unknown): string {
   const message = cause instanceof Error ? cause.message : String(cause);
   console.error(`Chat error: ${message}`);
   if (LoadAPIKeyError.isInstance(cause)) {
-    return "Genie is not set up yet: GOOGLE_GENERATIVE_AI_API_KEY is missing on the server.";
+    return "Genie is not set up yet: GOOGLE_GENERATIVE_AI_API_KEY is missing on the server. Please tell your developer to add it.";
   }
   if (APICallError.isInstance(cause)) {
-    if (cause.statusCode === 429) return "Genie has reached the Gemini rate limit. Wait a minute and try again.";
+    if (cause.statusCode === 429) return "Genie has reached the Gemini rate limit. Please wait a minute and try again.";
     if (cause.statusCode === 400 || cause.statusCode === 401 || cause.statusCode === 403) {
       return "Gemini rejected the request. Check GOOGLE_GENERATIVE_AI_API_KEY and GEMINI_MODEL on the server.";
     }

@@ -19,6 +19,8 @@ export interface CommerceTool {
   run: (userId: string, input: unknown) => Promise<unknown>;
 }
 
+const NO_INPUT_INSTRUCTION = "Do not retry with empty {}. Explain this clearly to the user or suggest valid alternatives.";
+
 function defineTool<Schema extends z.ZodObject>(
   definition: Omit<CommerceTool, "inputSchema" | "run"> & {
     inputSchema: Schema;
@@ -30,11 +32,33 @@ function defineTool<Schema extends z.ZodObject>(
     ...definition,
     run: async (userId, input) => {
       try {
-        return await run(userId, inputSchema.parse(input));
+        // Missing or partially provided required input must never throw or surface INTERNAL_ERROR.
+        if (input === null || input === undefined) {
+          return {
+            ok: false,
+            error: "No input was provided.",
+            instruction: NO_INPUT_INSTRUCTION,
+          };
+        }
+        let parsed: z.output<Schema>;
+        try {
+          parsed = inputSchema.parse(input);
+        } catch (error) {
+          return {
+            ok: false,
+            error: toPublicMessage(error),
+            instruction: NO_INPUT_INSTRUCTION,
+          };
+        }
+        return await run(userId, parsed);
       } catch (error) {
         // Never let a tool throw an unhandled error that surfaces as INTERNAL_ERROR.
-        // Return the public-facing message as the tool result so the LLM can react.
-        return { error: toPublicMessage(error) };
+        // Return the public-facing ok:false envelope so the LLM can react in the same turn.
+        return {
+          ok: false,
+          error: toPublicMessage(error),
+          instruction: NO_INPUT_INSTRUCTION,
+        };
       }
     },
   };
@@ -138,5 +162,7 @@ export function toPublicMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
   if (isRuleError(message)) return message;
   console.error(error);
-  return "INTERNAL_ERROR: Something went wrong on our side. Please try again.";
+  // Never surface a raw INTERNAL_ERROR string to the model/user: return a clear,
+  // actionable message so the assistant always knows how to recover.
+  return "Something went wrong on our side. Please try again or adjust the request.";
 }

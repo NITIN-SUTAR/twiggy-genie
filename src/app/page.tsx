@@ -1,5 +1,2639 @@
-import { GenieApp } from "@/components/genie-app";
+"use client";
+
+import { useChat } from "@ai-sdk/react";
+import {
+  getToolName,
+  isTextUIPart,
+  isToolUIPart,
+  type ChatStatus,
+  type DynamicToolUIPart,
+  type ToolUIPart,
+  type UIMessage,
+} from "ai";
+import clsx from "clsx";
+import { useCallback, useEffect, useRef, useState } from "react";
+import Markdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import {
+  ArrowRight,
+  BellRing,
+  ChefHat,
+  Check,
+  ChevronDown,
+  Clock,
+  Compass,
+  Copy,
+  Flame,
+  Leaf,
+  Link2,
+  MapPin,
+  MessageCircle,
+  Mic,
+  MicOff,
+  Minus,
+  Plus,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+  ShoppingBag,
+  Sparkles,
+  Square,
+  UtensilsCrossed,
+  UserCog,
+  Volume2,
+  VolumeX,
+  Wallet,
+  X,
+} from "lucide-react";
+import { api, ApiError, errorText, rupees, type Cart, type Order, type Profile, type Session } from "@/lib/client-api";
+import { DEMO_USERS } from "@/lib/demo-users";
+import { DIETS } from "@/lib/guardrails";
+
+type ViewTab = "chat" | "explore" | "orders";
+type ExploreFilter = "all" | "veg" | "spicy" | "cheap";
+interface RestaurantHit {
+  id: string;
+  name: string;
+  cuisine: string;
+  city: string;
+  rating: number;
+  prepTime: number;
+  distanceKm: number;
+  etaMinutes: number;
+  isOpen: boolean;
+  description?: string;
+  sampleDishes: { id: string; name: string; price: number; diet: string; spiceLevel: string; allergens: string[] }[];
+  dishesHiddenForSafety?: number;
+}
+
+const TOKEN_KEY = "twiggy-token";
+const POLL_MS = 10_000;
+const HIGH_VALUE_LIMIT = 2000;
+const MCP_ENDPOINT = "https://twiggy-genie-nitin.vercel.app/mcp";
+
+const STEPS = [
+  { status: "PLACED", label: "Placed" },
+  { status: "ACCEPTED", label: "Accepted" },
+  { status: "PREPARING", label: "Preparing" },
+  { status: "OUT_FOR_DELIVERY", label: "On the way" },
+  { status: "DELIVERED", label: "Delivered" },
+];
+const isActive = (order: Order) => !["DELIVERED", "CANCELLED"].includes(order.status);
+const canCancel = (order: Order) => ["PLACED", "ACCEPTED"].includes(order.status);
+
+const DIET_LABELS: Record<string, string> = {
+  veg: "Pure Veg",
+  jain: "Jain",
+  eggetarian: "Eggetarian",
+  nonveg: "Non-Veg",
+};
+
+const loginDemo = (token: string) => api<Session>("/api/auth/demo", undefined, { method: "POST", body: { token } });
+
+async function restoreSession(): Promise<Session> {
+  const token = localStorage.getItem(TOKEN_KEY);
+  if (token) {
+    try {
+      return { token, ...(await api<{ user: Profile }>("/api/me", token)) };
+    } catch (error) {
+      if (!(error instanceof ApiError && error.status === 401)) throw error;
+    }
+  }
+  return loginDemo(DEMO_USERS[0].token);
+}
+
+function istGreeting(): string {
+  const hour = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" })).getHours();
+  if (hour < 12) return "Good morning · Ready when you are";
+  if (hour < 17) return "Good afternoon · Ready when you are";
+  if (hour < 20) return "Good evening · Ready when you are";
+  return "Good night · Ready when you are";
+}
+
+function stripMarkdown(text: string): string {
+  return text
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/#{1,6}\s?/g, "")
+    .replace(/\*\*|__/g, "")
+    .replace(/\*|_/g, "")
+    .replace(/`{1,3}/g, "")
+    .replace(/^>\s?/gm, "")
+    .replace(/\n+/g, " ")
+    .trim();
+}
+
+interface Suggestion {
+  label: string;
+  text: string;
+}
+
+const SUGGESTIONS: Suggestion[] = [
+  { label: "🌶️ Something spicy", text: "Something spicy under ₹300" },
+  { label: "⚖️ Compare under ₹300", text: "Compare the best dishes under ₹300" },
+  { label: "⏱️ In 30 mins", text: "In 30 mins" },
+  { label: "✨ Surprise me", text: "Order something nice for me within my budget" },
+];
+
+const INPUT_PLACEHOLDERS = [
+  "Ask Genie to find food, edit your cart or track an order…",
+];
+
+const EXPLORE_FILTERS: { id: ExploreFilter; label: string }[] = [
+  { id: "all", label: "All" },
+  { id: "veg", label: "Veg" },
+  { id: "spicy", label: "Spicy" },
+  { id: "cheap", label: "Under ₹300" },
+];
+
+type ToolPart = ToolUIPart | DynamicToolUIPart;
+
+type Recognizer = {
+  lang: string;
+  interimResults: boolean;
+  start(): void;
+  stop(): void;
+  abort(): void;
+  onresult: ((ev: unknown) => void) | null;
+  onend: (() => void) | null;
+  onerror: (() => void) | null;
+};
+type RecognizerCtor = new () => Recognizer;
 
 export default function Home() {
-  return <GenieApp />;
+  // Deterministic server-safe initial state (identical on server and client).
+  const [session, setSession] = useState<Session | null>(null);
+  const [sessionError, setSessionError] = useState<string | null>(null);
+  const [cart, setCart] = useState<Cart | null>(null);
+  const [orders, setOrders] = useState<Order[]>([]);
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [mcpModalOpen, setMcpModalOpen] = useState(false);
+  const [voiceListening, setVoiceListening] = useState(false);
+  const [voiceTranscript, setVoiceTranscript] = useState("");
+  const [mounted, setMounted] = useState(false);
+  const [tab, setTab] = useState<ViewTab>("chat");
+  const [restaurants, setRestaurants] = useState<RestaurantHit[]>([]);
+  const [restaurantQuery, setRestaurantQuery] = useState("");
+  const [restaurantLoading, setRestaurantLoading] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const [cityMenuOpen, setCityMenuOpen] = useState(false);
+
+  // Client-only values computed during render based on mount state.
+  const greeting = mounted ? istGreeting() : "";
+  const micSupported = mounted ? (() => {
+    if (typeof window === "undefined") return false;
+    const win = window as unknown as { SpeechRecognition?: RecognizerCtor; webkitSpeechRecognition?: RecognizerCtor };
+    return Boolean(win.SpeechRecognition ?? win.webkitSpeechRecognition);
+  })() : false;
+
+  const token = useRef("");
+  const lastRefresh = useRef(0);
+  const voiceTranscriptRef = useRef("");
+  const recognitionRef = useRef<Recognizer | null>(null);
+
+  const refresh = useCallback(async () => {
+    const id = ++lastRefresh.current;
+    try {
+      const [nextCart, history] = await Promise.all([
+        api<Cart>("/api/cart", token.current),
+        api<{ orders: Order[] }>("/api/orders", token.current),
+      ]);
+      if (id !== lastRefresh.current) return;
+      setCart(nextCart);
+      setOrders(history.orders);
+    } catch {
+      // Cart/orders refresh failures are non-fatal; the next poll retries automatically.
+    }
+  }, []);
+
+  const {
+    messages,
+    setMessages,
+    sendMessage,
+    stop,
+    status,
+    error,
+    clearError,
+  } = useChat({
+    id: "genie",
+    onFinish: () => void refresh(),
+  });
+
+  const authorization = () => ({ headers: { Authorization: `Bearer ${token.current}` } });
+
+  const handleSend = useCallback(
+    (text: string) => {
+      void sendMessage({ text }, authorization());
+    },
+    [sendMessage],
+  );
+
+  // Re-send the most recent user message in 1 click, keeping full chat history.
+  const retryLastUserMessage = useCallback(() => {
+    const lastUser = [...messages].reverse().find((m) => m.role === "user");
+    if (!lastUser) return;
+    const text = lastUser.parts.filter(isTextUIPart).map((p) => p.text).join("\n\n");
+    if (text.trim()) void sendMessage({ text }, authorization());
+  }, [messages, sendMessage]);
+
+  const startSession = useCallback(
+    (next: Session) => {
+      token.current = next.token;
+      localStorage.setItem(TOKEN_KEY, next.token);
+      setSession(next);
+      setCart(null);
+      setOrders([]);
+      setMessages([]);
+      clearError();
+      void refresh();
+    },
+    [clearError, refresh, setMessages],
+  );
+
+  // Single mount effect: populate client-only values after hydration.
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setMounted(true);
+    let ignore = false;
+    restoreSession()
+      .then((restored) => {
+        if (!ignore) startSession(restored);
+      })
+      .catch((err: Error) => {
+        if (!ignore) setSessionError(err.message);
+      });
+    return () => {
+      ignore = true;
+    };
+  }, [startSession]);
+
+  const hasActiveOrder = orders.some(isActive);
+  useEffect(() => {
+    if (!hasActiveOrder) return;
+    const timer = setInterval(refresh, POLL_MS);
+    return () => clearInterval(timer);
+  }, [hasActiveOrder, refresh]);
+
+  async function switchToDemo(demoToken: string) {
+    await stop();
+    startSession(await loginDemo(demoToken));
+  }
+
+  async function sendSuggestion(suggestion: Suggestion) {
+    const hasPeanutAllergy = session?.user.allergens.some((allergen) => /peanut|groundnut/.test(allergen));
+    if (suggestion.text.includes("peanut") && !hasPeanutAllergy) {
+      try {
+        await switchToDemo("demo-allergy-token");
+      } catch {
+        return;
+      }
+    }
+    void handleSend(suggestion.text);
+  }
+
+  async function runAction(path: string, method: string) {
+    try {
+      await api(path, token.current, { method });
+      await refresh();
+    } catch {
+      await refresh();
+    }
+  }
+
+  /** Adjusts one cart line quantity directly via POST /api/cart/item (0 removes). */
+  async function adjustQuantity(dishId: string, delta: number) {
+    try {
+      await api<Cart>("/api/cart/item", token.current, { method: "POST", body: { dishId, quantity: delta } });
+      await refresh();
+    } catch {
+      await refresh();
+    }
+  }
+
+  /** Browses safe restaurants via GET /api/restaurants. */
+  async function searchRestaurants(query: string) {
+    setRestaurantLoading(true);
+    try {
+      const params = new URLSearchParams();
+      if (query.trim()) params.set("query", query.trim());
+      const data = await api<{ results: RestaurantHit[]; hint?: string | null }>(`/api/restaurants?${params.toString()}`);
+      setRestaurants(data.results);
+    } catch {
+      setRestaurants([]);
+    } finally {
+      setRestaurantLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    if (tab !== "explore") return;
+    const id = setTimeout(() => void searchRestaurants(restaurantQuery), 300);
+    return () => clearTimeout(id);
+  }, [tab, restaurantQuery]);
+
+  /** Updates the city immediately via PATCH /api/me. */
+  async function changeCity(city: string) {
+    setCityMenuOpen(false);
+    if (!session) return;
+    try {
+      const { user } = await api<{ user: Profile }>("/api/me", token.current, {
+        method: "PATCH",
+        body: { city },
+      });
+      setSession({ ...session, user });
+      if (tab === "explore") void searchRestaurants(restaurantQuery);
+      void refresh();
+    } catch {
+      // Keep the current city on failure.
+    }
+  }
+
+  /** 1-click "+ Add" from Explore: add a dish to the cart directly. */
+  async function addFromExplore(dishId: string) {
+    try {
+      await api<Cart>("/api/cart/item", token.current, { method: "POST", body: { dishId, quantity: 1 } });
+      await refresh();
+      setToast("Dish added to your cart.");
+    } catch {
+      setToast("Could not add that dish. It may not fit your diet or allergens.");
+    }
+  }
+
+  function shareCart() {
+    try {
+      const url = `${window.location.origin}/?cart=1`;
+      void navigator.clipboard.writeText(url);
+      setToast("Cart link copied — share it with friends!");
+    } catch {
+      setToast("Could not copy the link.");
+    }
+  }
+
+  // Auto-dismiss the share toast after a few seconds (client-only timer, post-mount).
+  useEffect(() => {
+    if (!toast) return;
+    const id = setTimeout(() => setToast(null), 2600);
+    return () => clearTimeout(id);
+  }, [toast]);
+
+  // City dropdown: close on outside click / Escape (client-only, after mount).
+  useEffect(() => {
+    if (!cityMenuOpen) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") setCityMenuOpen(false);
+    }
+    function onPointerDown(event: MouseEvent) {
+      if (!(event.target as HTMLElement).closest("[data-city-menu]")) setCityMenuOpen(false);
+    }
+    document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("mousedown", onPointerDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("mousedown", onPointerDown);
+    };
+  }, [cityMenuOpen]);
+
+  const busy = status === "submitted" || status === "streaming";
+
+  const startVoice = () => {
+    if (!recognitionRef.current) {
+      const win = typeof window !== "undefined" ? (window as unknown as { SpeechRecognition?: RecognizerCtor; webkitSpeechRecognition?: RecognizerCtor }) : undefined;
+      const Ctor = win?.SpeechRecognition ?? win?.webkitSpeechRecognition;
+      if (!Ctor) return;
+      const rec = new Ctor();
+      rec.lang = "en-IN";
+      rec.interimResults = false;
+      rec.onresult = (ev) => {
+        const results = (ev as { results: Array<Array<{ transcript: string }>> }).results;
+        const transcript = results[0]?.[0]?.transcript ?? "";
+        voiceTranscriptRef.current = transcript;
+        setVoiceTranscript(transcript);
+      };
+      rec.onend = () => {
+        setVoiceListening(false);
+        const transcript = voiceTranscriptRef.current.trim();
+        voiceTranscriptRef.current = "";
+        setVoiceTranscript("");
+        if (transcript) {
+          void handleSend(transcript);
+        }
+      };
+      rec.onerror = () => {
+        setVoiceListening(false);
+      };
+      recognitionRef.current = rec;
+    }
+    setVoiceListening(true);
+    recognitionRef.current.start();
+  };
+  const stopVoice = () => {
+    try {
+      recognitionRef.current?.stop();
+    } catch {}
+    setVoiceListening(false);
+  };
+
+  return (
+    <div className="min-h-screen md:h-dvh flex flex-col bg-[#FAF8F5] text-[#1C1917] overflow-x-hidden md:overflow-hidden">
+      {/* Top header — clean single row */}
+      <header className="sticky top-0 z-20 h-16 shrink-0">
+        <div className="flex h-full items-center justify-between gap-3 border-b border-[#EBE7E0] bg-white px-4 sm:px-8">
+          <div className="flex min-w-0 items-center gap-2.5 flex-shrink-0">
+            <TwiggyLogo />
+            <nav role="tablist" aria-label="Main views" className="ml-2 hidden items-center gap-1 sm:flex">
+                {([
+                  { id: "chat", label: "Genie chat", icon: MessageCircle },
+                  { id: "explore", label: "Explore", icon: Compass },
+                  { id: "orders", label: "Orders", icon: ShoppingBag },
+                ] as const).map((item) => {
+                  const Icon = item.icon;
+                const active = tab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setTab(item.id)}
+                    className={clsx(
+                      "relative inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold transition-all duration-150 active:scale-95",
+                      active ? "text-[#EA580C]" : "text-stone-500 hover:text-stone-900",
+                    )}
+                  >
+                    <Icon className="size-3.5" aria-hidden />
+                    {item.label}
+                    {active && <span className="absolute inset-x-2 -bottom-[13px] h-0.5 rounded-full bg-[#EA580C]" />}
+                  </button>
+                );
+              })}
+            </nav>
+          </div>
+
+          <div className="flex items-center gap-2 flex-shrink-0 ml-auto">
+            <div className="relative shrink-0" data-city-menu>
+              <button
+                type="button"
+                onClick={() => setCityMenuOpen((v) => !v)}
+                aria-haspopup="listbox"
+                aria-expanded={cityMenuOpen}
+                aria-label="Select city"
+                className="inline-flex items-center gap-1.5 h-9 px-3 rounded-full bg-[#FAF8F5] hover:bg-orange-50/70 border border-[#E5E0D8] text-xs font-semibold text-[#1C1917] whitespace-nowrap transition-colors"
+              >
+                <MapPin className="size-3.5 text-[#EA580C] shrink-0" aria-hidden />
+                <span className="truncate">{session?.user.city ?? "Bengaluru"}</span>
+                <ChevronDown className="size-3.5 text-[#78716C] shrink-0" aria-hidden />
+              </button>
+              {cityMenuOpen && (
+                <ul
+                  role="listbox"
+                  aria-label="Select city"
+                  className="absolute right-0 mt-2 w-44 rounded-xl bg-white border border-[#EBE7E0] shadow-lg py-1 z-50"
+                >
+                  {CITIES.map((city) => (
+                    <li key={city}>
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={session?.user.city === city}
+                        onClick={() => void changeCity(city)}
+                        className={clsx(
+                          "flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-semibold transition-colors hover:bg-orange-50",
+                          session?.user.city === city ? "text-[#EA580C]" : "text-stone-700",
+                        )}
+                      >
+                        <span className="truncate">{city}</span>
+                        {session?.user.city === city && <Check className="size-3.5 shrink-0" aria-hidden />}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+            <button
+              onClick={() => setMcpModalOpen(true)}
+              aria-label="Open MCP endpoint modal"
+              className="flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800 transition-all duration-150 active:scale-95 hover:bg-emerald-100"
+            >
+              <span className="relative flex size-2">
+                <span className="absolute inline-flex size-full animate-ping rounded-full bg-emerald-400 opacity-75 motion-reduce:hidden" />
+                <span className="relative inline-flex size-2 rounded-full bg-emerald-500" />
+              </span>
+              MCP <code className="mono text-xs">/mcp</code>
+            </button>
+            <button
+              onClick={() => setDialogOpen(true)}
+              disabled={!session}
+              aria-label="Profile / Sign in"
+              className="flex items-center gap-1.5 rounded-full bg-[#EA580C] px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition-all duration-150 hover:bg-[#C2410C] active:scale-95 disabled:opacity-40"
+            >
+              <UserCog className="size-3.5" aria-hidden />
+              <span className="hidden sm:inline">{session ? "Profile / Edit" : "Sign in"}</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {sessionError ? (
+        <main className="grid flex-1 place-items-center p-4">
+          <div className="card p-6 max-w-md text-center border border-[#EBE7E0]">
+            <p className="font-semibold text-ink">Twiggy Genie could not start</p>
+            <p className="mt-2 text-sm text-muted">{sessionError}</p>
+            <button className="btn-primary mt-4" onClick={() => window.location.reload()}>
+              Try again
+            </button>
+          </div>
+        </main>
+      ) : (
+        <main className="max-w-6xl w-full mx-auto flex-1 min-h-0 px-4 sm:px-6 py-4 flex flex-col md:flex-row gap-6 overflow-y-auto md:overflow-hidden">
+          {tab === "explore" ? (
+            <ExploreView
+              restaurants={restaurants}
+              loading={restaurantLoading}
+              query={restaurantQuery}
+              onQueryChange={setRestaurantQuery}
+              onAdd={addFromExplore}
+              city={session?.user.city ?? "Bengaluru"}
+            />
+          ) : tab === "orders" ? (
+            <OrdersView
+              orders={orders}
+              busy={busy}
+              onCancel={(id) => void runAction(`/api/orders/${id}/cancel`, "POST")}
+              onStartOrdering={() => setTab("chat")}
+            />
+          ) : (
+            <div className="flex-1 min-h-0 flex flex-col md:flex-row gap-6">
+              {/* Left column — conversational stage */}
+              <section
+                aria-label="Conversational ordering"
+                className="flex-1 min-w-0 min-h-0 flex flex-col justify-between overflow-hidden"
+              >
+                <div
+                  className={clsx(
+                    "min-h-0 flex-1 overflow-y-auto flex flex-col",
+                    messages.length === 0 ? "justify-center" : "justify-start",
+                  )}
+                >
+                  {messages.length === 0 ? (
+                    <EmptyHero greeting={greeting} mounted={mounted} user={session?.user ?? null} onSuggestion={sendSuggestion} />
+                  ) : (
+                    <ChatMessages
+                      messages={messages}
+                      status={status}
+                      error={error}
+                      onRetryLast={retryLastUserMessage}
+                      onNewChat={() => {
+                        setMessages([]);
+                        clearError();
+                      }}
+                      budget={session?.user.budget ?? 0}
+                      onConfirmOrder={() => void handleSend("Yes, please confirm and place the order")}
+                      onDeclineOrder={() => void handleSend("Not now, let's change something")}
+                      mounted={mounted}
+                    />
+                  )}
+                </div>
+                <Composer
+                  busy={busy}
+                  disabled={!session}
+                  micSupported={micSupported}
+                  voiceListening={voiceListening}
+                  voiceTranscript={voiceTranscript}
+                  mounted={mounted}
+                  onStartVoice={startVoice}
+                  onStopVoice={stopVoice}
+                  onSend={handleSend}
+                  onStop={() => void stop()}
+                />
+              </section>
+
+              {/* Right column — 3 stacked cards */}
+              <aside aria-label="Cart, preferences & orders" className="w-full md:w-[340px] shrink-0 flex flex-col gap-4 overflow-y-auto">
+                <CartCard
+                  cart={cart}
+                  busy={busy}
+                  onRefresh={() => void refresh()}
+                  onClear={() => void runAction("/api/cart", "DELETE")}
+                  onAdjust={(dishId, delta) => void adjustQuantity(dishId, delta)}
+                  onReviewOrder={() => void handleSend("Preview my order")}
+                  onShare={shareCart}
+                />
+                {session && <PreferencesCard user={session.user} onEdit={() => setDialogOpen(true)} />}
+                <OrderTracker
+                  orders={orders}
+                  busy={busy}
+                  onCancel={(id) => void runAction(`/api/orders/${id}/cancel`, "POST")}
+                  onConnect={() => setMcpModalOpen(true)}
+                />
+              </aside>
+            </div>
+          )}
+        </main>
+      )}
+
+      {dialogOpen && session && (
+        <ProfileDialog
+          session={session}
+          onSwitchDemo={switchToDemo}
+          onLogin={async (next) => {
+            await stop();
+            startSession(next);
+          }}
+          onSaved={(user) => {
+            setSession({ ...session, user });
+            void refresh();
+          }}
+          onClose={() => setDialogOpen(false)}
+        />
+      )}
+
+      {mcpModalOpen && (
+        <McpModal token={session?.token ?? ""} onClose={() => setMcpModalOpen(false)} />
+      )}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Brand mark — steaming cloche icon                                  */
+/* ------------------------------------------------------------------ */
+
+function TwiggyLogo() {
+  return (
+    <div className="flex items-center gap-1.5 select-none">
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img src="/genie-mascot.png" alt="Twiggy Genie" className="h-11 w-11 rounded-full object-cover shrink-0 ring-2 ring-[#1C1917]/10 shadow-xs" />
+      <span className="flex items-baseline gap-1.5">
+        <span className="font-sans text-2xl sm:text-[26px] font-extrabold tracking-[-0.03em] text-[#1C1917] leading-none">
+          Twiggy
+        </span>
+        <span
+          className="font-serif italic text-3xl sm:text-[32px] font-normal leading-none text-[#F97316]"
+          style={{ WebkitTextStroke: "1px #1C1917", paintOrder: "stroke fill", textShadow: "1px 1px 0 #1C1917" }}
+        >
+          Genie
+        </span>
+        <span className="ml-1 self-center rounded-full bg-orange-50 border border-orange-200 px-2 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider text-[#EA580C]">
+          AI
+        </span>
+      </span>
+    </div>
+  );
+}
+
+
+
+/* ------------------------------------------------------------------ */
+/* Left column — empty state hero                                     */
+/* ------------------------------------------------------------------ */
+
+const ROTATION_WORDS = ["craving?", "hungry for?", "in the mood for?", "ordering tonight?"];
+
+function EmptyHero({
+  greeting,
+  mounted,
+  user,
+  onSuggestion,
+}: {
+  greeting: string;
+  mounted: boolean;
+  user: Profile | null;
+  onSuggestion: (suggestion: Suggestion) => void;
+}) {
+  const [wordIndex, setWordIndex] = useState(0);
+  const word = ROTATION_WORDS[wordIndex];
+
+  // Start the cycle strictly after mount so SSR always renders "craving?".
+  useEffect(() => {
+    if (!mounted) return;
+    const id = setInterval(() => setWordIndex((i) => (i + 1) % ROTATION_WORDS.length), 3200);
+    return () => clearInterval(id);
+  }, [mounted]);
+
+  const FOOD_PICKS = [
+    {
+      name: "Paneer",
+      send: "Order spicy paneer under ₹300",
+      bg: "from-[#F59E0B] via-[#EA580C] to-[#C2410C]",
+      icon: ChefHat,
+      svg: (
+        <svg viewBox="0 0 64 64" fill="none" className="size-full" aria-hidden>
+          <circle cx="32" cy="24" r="16" fill="#FDE68A" />
+          <ellipse cx="32" cy="34" rx="18" ry="12" fill="#B45309" />
+          <circle cx="24" cy="30" r="3" fill="#FCD34D" />
+          <circle cx="40" cy="30" r="3" fill="#FCD34D" />
+          <path d="M22 38h20" stroke="#92400E" strokeWidth="1.5" strokeLinecap="round" />
+        </svg>
+      ),
+    },
+    {
+      name: "Fried Rice",
+      send: "Order veg fried rice under ₹300",
+      bg: "from-[#FBBF24] via-[#F59E0B] to-[#B45309]",
+      icon: ChefHat,
+      svg: (
+        <svg viewBox="0 0 64 64" fill="none" className="size-full" aria-hidden>
+          <ellipse cx="32" cy="28" rx="20" ry="14" fill="#FCD34D" />
+          <path d="M14 28c4 10 10 14 18 14s14-4 18-14" stroke="#B45309" strokeWidth="1.5" strokeLinecap="round" />
+          <circle cx="26" cy="24" r="2.5" fill="#111827" />
+          <circle cx="38" cy="24" r="2.5" fill="#111827" />
+          <circle cx="32" cy="28" r="2.5" fill="#111827" />
+        </svg>
+      ),
+    },
+    {
+      name: "Dosa",
+      send: "Order masala dosa",
+      bg: "from-[#D97706] via-[#B45309] to-[#7C2D12]",
+      icon: BellRing,
+      svg: (
+        <svg viewBox="0 0 64 64" fill="none" className="size-full" aria-hidden>
+          <ellipse cx="32" cy="32" rx="22" ry="16" fill="#FCD34D" />
+          <ellipse cx="32" cy="32" rx="15" ry="10" fill="#FDE68A" />
+          <path d="M10 34c6-8 38-8 44 0" stroke="#F97316" strokeWidth="2" strokeLinecap="round" />
+          <ellipse cx="20" cy="46" rx="8" ry="4" fill="#34D399" />
+          <ellipse cx="44" cy="46" rx="8" ry="4" fill="#34D399" />
+        </svg>
+      ),
+    },
+  ];
+
+  return (
+    <div className="mx-auto w-full max-w-2xl flex flex-col items-center text-center">
+      <div className="mx-auto mb-2 h-24 w-24 shrink-0">
+        <GenieMascot />
+      </div>
+
+      <p className="serif mt-1 text-sm font-semibold text-[#EA580C] uppercase tracking-wider min-h-[20px]">{greeting}</p>
+      <h1 className="text-3xl font-extrabold tracking-tight text-center sm:text-4xl">
+        What are you{" "}
+        <span
+          key={word}
+          className="word-animate inline-block min-w-[220px] whitespace-nowrap font-serif italic font-normal text-[#EA580C] sm:min-w-[280px] py-1 leading-tight"
+        >
+          {word}
+        </span>
+      </h1>
+      <p className="mt-1 text-sm text-[#78716C] text-center">
+        Tell me your budget, delivery time and what to avoid.
+      </p>
+
+      <div className="mt-4 grid w-full max-w-md grid-cols-3 gap-3">
+        {FOOD_PICKS.map((pick) => (
+          <button
+            key={pick.name}
+            disabled={!user}
+            onClick={() => onSuggestion({ label: pick.name, text: pick.send })}
+            className="group relative block overflow-hidden rounded-xl border border-[#EBE7E0] text-left disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            <span className={clsx("relative flex h-16 items-center justify-center bg-gradient-to-br", pick.bg)}>
+              <span className="absolute inset-0 bg-black/25" />
+              <span className="relative">{pick.svg}</span>
+            </span>
+            <span className="block bg-white px-2 py-1.5 text-xs font-semibold text-ink">{pick.name}</span>
+          </button>
+        ))}
+      </div>
+
+      <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+        {SUGGESTIONS.map((suggestion) => (
+          <button
+            key={suggestion.label}
+            disabled={!user}
+            onClick={() => onSuggestion(suggestion)}
+            className="rounded-full border border-[#EBE7E0] bg-white px-4 py-2 text-sm font-medium text-ink transition-all duration-150 hover:border-[#EA580C] hover:bg-orange-50/60 active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            {suggestion.label}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** Cheerful Genie mascot in a white chef hat, holding a cloche with rising steam, gentle float. */
+function GenieMascot() {
+  return (
+    <div className="animate-float text-[#EA580C]">
+      <svg viewBox="0 0 96 96" fill="none" stroke="currentColor" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round" className="size-full" aria-hidden>
+        {/* Rising steam */}
+        <path d="M30 12q-6 10 0 20" className="steam" strokeDasharray="6" />
+        <path d="M46 8q-6 10 0 20" className="steam" style={{ animationDelay: "0.6s" }} strokeDasharray="6" />
+        <path d="M62 12q-6 10 0 20" className="steam" style={{ animationDelay: "1.2s" }} strokeDasharray="6" />
+        {/* Chef hat */}
+        <path d="M26 40c0-14 10-26 22-26s22 12 22 26" />
+        <path d="M20 40h56" />
+        {/* Face */}
+        <circle cx="48" cy="50" r="16" />
+        <circle cx="41" cy="48" r="2.5" fill="currentColor" stroke="none" />
+        <circle cx="55" cy="48" r="2.5" fill="currentColor" stroke="none" />
+        <path d="M44 58q4 4 8 0" />
+        {/* Cloche platter */}
+        <path d="M32 66h32a16 16 0 0 1-32 0Z" />
+        <path d="M48 66v10" />
+        {/* Arms */}
+        <path d="M32 60L22 66M64 60l10 6" />
+      </svg>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Left column — chat messages                                        */
+/* ------------------------------------------------------------------ */
+
+function ChatMessages({
+  messages,
+  status,
+  error,
+  onRetryLast,
+  onNewChat,
+  budget,
+  onConfirmOrder,
+  onDeclineOrder,
+  mounted,
+}: {
+  messages: UIMessage[];
+  status: ChatStatus;
+  error?: Error;
+  onRetryLast: () => void;
+  onNewChat: () => void;
+  budget: number;
+  onConfirmOrder: () => void;
+  onDeclineOrder: () => void;
+  mounted: boolean;
+}) {
+  const scroller = useRef<HTMLDivElement>(null);
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const followsBottom = useRef(true);
+  const busy = status === "submitted" || status === "streaming";
+  const last = messages.at(-1);
+  const isWriting = last?.role === "assistant" && last.parts.at(-1)?.type === "text";
+
+  useEffect(() => {
+    if (!messages.length) return;
+    if (followsBottom.current) {
+      messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+    }
+  }, [messages, status, error]);
+
+  return (
+    <section aria-label="Chat with Genie" className="card flex h-full min-h-0 flex-col overflow-hidden border border-[#EBE7E0]">
+      {messages.length > 0 && (
+        <div className="flex items-center justify-between border-b border-[#EBE7E0] px-4 py-2">
+          <h2 className="text-stone-900 text-base font-bold tracking-tight">Chat with Genie</h2>
+          <button
+            onClick={onNewChat}
+            disabled={busy}
+            aria-label="New chat"
+            className="flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs text-muted hover:bg-surface disabled:opacity-40"
+          >
+            <Plus className="size-3.5" aria-hidden />
+            New chat
+          </button>
+        </div>
+      )}
+
+      <div
+        ref={scroller}
+        role="log"
+        onScroll={({ currentTarget: el }) => {
+          followsBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+        }}
+        className="min-h-0 flex-1 scroll-smooth space-y-5 overflow-y-auto overscroll-contain p-4 lg:p-6"
+      >
+        {messages.map((message) => (
+          <Message
+            key={message.id}
+            message={message}
+            onRetryLast={onRetryLast}
+            budget={budget}
+            onConfirmOrder={onConfirmOrder}
+            onDeclineOrder={onDeclineOrder}
+            mounted={mounted}
+          />
+        ))}
+
+        {busy && !isWriting && (
+          <p role="status" className="flex items-center gap-1.5 text-sm text-muted">
+            {[0, 150, 300].map((delay) => (
+              <span
+                key={delay}
+                style={{ animationDelay: `${delay}ms` }}
+                className="size-2 rounded-full bg-[#EA580C] motion-safe:animate-pulse"
+              />
+            ))}
+            <span className="ml-1">Genie is working on it</span>
+          </p>
+        )}
+
+        {error && (
+          <div role="alert" className="flex flex-wrap items-center gap-3 rounded-xl border border-[#FBCCD1] bg-[#FDF2F2] p-3 text-sm text-[#9C2B2B]">
+            <p className="min-w-0 flex-1">{readableError(error)}</p>
+            <button
+              onClick={onRetryLast}
+              className="rounded-lg border border-[#FBCCD1] px-3 py-1 font-medium text-[#9C2B2B] hover:bg-[#FDF2F2]"
+            >
+              Retry now
+            </button>
+          </div>
+        )}
+
+        {/* Invisible anchor that we scroll into view after messages change. */}
+        <div ref={messagesEndRef} aria-hidden className="h-px" />
+      </div>
+    </section>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Speaker / Read-aloud icon inline in each assistant reply           */
+/* ------------------------------------------------------------------ */
+
+function SpeakerButton({ text }: { text: string }) {
+  const [speaking, setSpeaking] = useState(false);
+
+  function speak() {
+    if (speaking) {
+      speechSynthesis.cancel();
+      setSpeaking(false);
+      return;
+    }
+    setSpeaking(true);
+    try {
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.onend = () => setSpeaking(false);
+      utterance.onerror = () => setSpeaking(false);
+      speechSynthesis.speak(utterance);
+    } catch {
+      setSpeaking(false);
+    }
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={speak}
+      aria-label={speaking ? "Stop reading aloud" : "Read reply aloud"}
+      title={speaking ? "Stop reading aloud" : "Read reply aloud"}
+      className={clsx(
+        "shrink-0 rounded-full p-1.5 text-stone-500 transition-all duration-150 hover:bg-surface hover:text-stone-900 active:scale-95",
+        speaking ? "text-[#EA580C] animate-pulse" : "",
+      )}
+    >
+      {speaking ? <VolumeX className="size-4" aria-hidden /> : <Volume2 className="size-4" aria-hidden />}
+    </button>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Luxury receipt / bill card for order previews                       */
+/* ------------------------------------------------------------------ */
+
+interface ReceiptLine {
+  label: string;
+  value: string;
+}
+
+interface Receipt {
+  title: string;
+  lines: ReceiptLine[];
+  total?: string;
+  confirmationId?: string;
+  eta?: string;
+}
+
+const RECEIPT_LABEL_PATTERN = /^(subtotal|delivery\s+fee|delivery fee|total|grand\s+total|confirmation(?:\s+id)?|eta)\b\s*[:\-–]?\s*(.+)$/i;
+
+function parseReceipt(text: string): Receipt | null {
+  if (!/confirmation|subtotal|delivery fee|grand total|\btotal\b|eta\b/i.test(text)) return null;
+
+  const lines: ReceiptLine[] = [];
+  const title = "Order receipt";
+  let total: string | undefined;
+  let confirmationId: string | undefined;
+  let eta: string | undefined;
+
+  for (const rawLine of text.split("\n")) {
+    const clean = rawLine.replace(/[*_`]/g, "").trim();
+    if (/confirmation\s*(id)?\s*[:\-–]?\s*(.+)/i.test(clean)) {
+      const m = clean.match(/confirmation\s*(id)?\s*[:\-–]?\s*(.+)/i);
+      if (m) confirmationId = m[2].trim();
+      continue;
+    }
+    if (/eta\s*[:\-–]?\s*(.+)/i.test(clean)) {
+      const m = clean.match(/eta\s*[:\-–]?\s*(.+)/i);
+      if (m) eta = m[2].trim();
+      continue;
+    }
+    const m = clean.match(RECEIPT_LABEL_PATTERN);
+    if (m) {
+      const label = m[1].replace(/\s+/g, " ").trim();
+      const value = m[2].trim();
+      if (/grand\s+total/i.test(label)) {
+        total = value;
+      } else if (!/total/i.test(label)) {
+        lines.push({ label, value });
+      }
+    }
+  }
+
+  if (!total && lines.length === 0) return null;
+  if (!total) total = lines.at(-1)?.value;
+
+  return { title, lines, total, confirmationId, eta };
+}
+
+function ReceiptCard({ receipt }: { receipt: Receipt }) {
+  return (
+    <div className="overflow-hidden rounded-2xl border border-stone-300 bg-white shadow-xs">
+      <div className="bg-gradient-to-r from-[#EA580C] to-[#F59E0B] px-4 py-2.5">
+        <p className="font-mono text-[11px] font-semibold uppercase tracking-widest text-white">{receipt.title}</p>
+      </div>
+      <div className="space-y-1.5 px-4 py-3">
+        {receipt.lines.map((line, index) => (
+          <div key={index} className="flex items-baseline justify-between gap-4 text-sm">
+            <span className="text-stone-600">{line.label}</span>
+            <span className="tabular-nums text-stone-900">{line.value}</span>
+          </div>
+        ))}
+      </div>
+      <div className="mx-4 border-dashed border-stone-300" />
+      <div className="flex items-center justify-between gap-4 px-4 py-3">
+        <span className="font-bold text-stone-900">Grand Total</span>
+        <span className="font-mono text-base font-bold text-stone-900 tabular-nums">{receipt.total}</span>
+      </div>
+      {(receipt.confirmationId || receipt.eta) && (
+        <div className="space-y-1 border-t border-dashed border-stone-300 px-4 py-3 text-xs text-stone-600">
+          {receipt.confirmationId && (
+            <p>
+              Confirmation ID: <span className="font-mono font-semibold text-stone-800">{receipt.confirmationId}</span>
+            </p>
+          )}
+          {receipt.eta && <p>ETA: {receipt.eta}</p>}
+        </div>
+      )}
+      <div className="flex items-center gap-2 border-t border-stone-200 bg-emerald-50 px-4 py-2.5">
+        <Check className="size-4 text-emerald-700" aria-hidden />
+        <span className="text-xs font-semibold text-emerald-800">Guardrails Verified</span>
+      </div>
+      <div className="mx-4 my-3 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+        <p className="font-semibold">Please reply <span className="font-mono font-bold">“Yes”</span> to confirm this order.</p>
+      </div>
+    </div>
+  );
+}
+
+function AssistantContent({ text }: { text: string }) {
+  const receipt = parseReceipt(text);
+  return (
+    <>
+      {receipt && <ReceiptCard receipt={receipt} />}
+      <div className="markdown wrap-anywhere">
+        <Markdown remarkPlugins={[remarkGfm]} disallowedElements={["a", "img"]} unwrapDisallowed>
+          {text}
+        </Markdown>
+      </div>
+    </>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Order preview ticket                                               */
+/* ------------------------------------------------------------------ */
+
+interface PreviewTicketData {
+  restaurantName?: string;
+  etaMinutes?: number;
+  city?: string;
+  items: { name: string; quantity: number; price: number }[];
+  subtotal?: number;
+  deliveryFee?: number;
+  total?: number;
+  confirmationId?: string;
+  expiresAt?: string;
+}
+
+function getPreviewOutput(message: UIMessage): PreviewTicketData | null {
+  for (const part of message.parts) {
+    if (!isToolUIPart(part)) continue;
+    if (getToolName(part) !== "preview_order") continue;
+    if (part.state !== "output-available") continue;
+    const out = part.output as Record<string, unknown> | null;
+    if (!out || typeof out !== "object") continue;
+
+    const restaurant = out.restaurant as { name?: string; etaMinutes?: number; city?: string } | undefined;
+    const rawItems = (out.items ?? []) as Array<{ name?: string; quantity?: number; price?: number; lineTotal?: number }>;
+
+    return {
+      restaurantName: restaurant?.name,
+      etaMinutes: restaurant?.etaMinutes,
+      city: restaurant?.city,
+      items: rawItems.map((i) => ({
+        name: i.name ?? "",
+        quantity: i.quantity ?? 1,
+        price: i.price ?? 0,
+      })),
+      subtotal: typeof out.subtotal === "number" ? out.subtotal : undefined,
+      deliveryFee: typeof out.deliveryFee === "number" ? out.deliveryFee : undefined,
+      total: typeof out.total === "number" ? out.total : undefined,
+      confirmationId: typeof out.confirmationId === "string" ? out.confirmationId : undefined,
+      expiresAt: typeof out.expiresAt === "string" ? out.expiresAt : undefined,
+    };
+  }
+  return null;
+}
+
+interface PreviewTicketProps {
+  data: PreviewTicketData;
+  budget: number;
+  onConfirm: () => void;
+  onDecline: () => void;
+  mounted: boolean;
+}
+
+function PreviewTicket({ data, budget, onConfirm, onDecline, mounted }: PreviewTicketProps) {
+  const [now, setNow] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (!mounted || !data.expiresAt) return;
+    const tick = () => setNow(Date.now());
+    tick();
+    const id = setInterval(tick, 1000);
+    return () => clearInterval(id);
+  }, [mounted, data.expiresAt]);
+
+  const secondsLeft =
+    now && data.expiresAt ? Math.max(0, Math.floor((new Date(data.expiresAt).getTime() - now) / 1000)) : null;
+  const mmss = secondsLeft === null ? "--:--" : `${Math.floor(secondsLeft / 60)}:${String(secondsLeft % 60).padStart(2, "0")}`;
+
+  const total = data.total ?? 0;
+  const remaining = budget - total;
+  const highValue = total > HIGH_VALUE_LIMIT;
+
+  return (
+    <div className="overflow-hidden rounded-2xl border border-stone-300 bg-white shadow-xs">
+      <div className="flex items-center justify-between bg-gradient-to-r from-[#EA580C] to-[#F59E0B] px-4 py-2.5">
+        <p className="font-mono text-[11px] font-semibold uppercase tracking-widest text-white">Order preview · Ticket</p>
+        <span className="rounded-full bg-white/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-white">
+          {mmss}
+        </span>
+      </div>
+
+      <div className="space-y-1.5 px-4 py-3">
+        <div className="flex items-baseline justify-between gap-3">
+          <span className="font-bold text-stone-900">{data.restaurantName ?? "Restaurant"}</span>
+          <span className="text-xs text-stone-600">
+            {data.etaMinutes !== undefined ? `${data.etaMinutes} min` : "ETA —"} · {data.city ?? "—"}
+          </span>
+        </div>
+        <div className="space-y-1">
+          {data.items.map((item, index) => (
+            <div key={index} className="flex items-baseline justify-between gap-3 text-sm">
+              <span className="text-stone-700">
+                {item.quantity} × <span className="font-medium text-stone-900">{item.name}</span>
+              </span>
+              <span className="tabular-nums text-stone-900">{rupees((item.price ?? 0) * item.quantity)}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="mx-4 border-dashed border-stone-300" />
+
+      <div className="space-y-1 px-4 py-3 text-sm tabular-nums">
+        {data.subtotal !== undefined && (
+          <div className="flex justify-between text-stone-600">
+            <span>Subtotal</span>
+            <span>{rupees(data.subtotal)}</span>
+          </div>
+        )}
+        {data.deliveryFee !== undefined && (
+          <div className="flex justify-between text-stone-600">
+            <span>Delivery fee</span>
+            <span>{rupees(data.deliveryFee)}</span>
+          </div>
+        )}
+        <div className="flex justify-between pt-1 text-base font-bold text-stone-900">
+          <span>Total</span>
+          <span className="font-mono">{rupees(total)}</span>
+        </div>
+      </div>
+
+      <div className="px-4 pb-3">
+        <span
+          className={clsx(
+            "inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold",
+            highValue
+              ? "bg-amber-50 text-amber-800 border border-amber-200"
+              : "bg-emerald-50 text-emerald-800 border border-emerald-200",
+          )}
+        >
+          <span className={clsx("size-1.5 rounded-full", highValue ? "bg-amber-500" : "bg-emerald-500")} aria-hidden />
+          {highValue
+            ? `Above ₹2,000 · needs a second confirmation`
+            : `${rupees(remaining)} left from your ₹${budget.toLocaleString("en-IN")} limit`}
+        </span>
+      </div>
+
+      <div className="flex gap-2 border-t border-stone-200 px-4 py-3">
+        <button
+          onClick={onConfirm}
+          className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#EA580C] px-4 text-sm font-semibold text-white transition-all hover:bg-[#C2410C] active:scale-95"
+        >
+          Yes, place order
+        </button>
+        <button
+          onClick={onDecline}
+          className="inline-flex h-10 items-center justify-center rounded-xl border border-stone-300 bg-white px-4 text-sm font-semibold text-stone-700 transition-all hover:bg-stone-100 active:scale-95"
+        >
+          Not now
+        </button>
+      </div>
+
+      {data.confirmationId && (
+        <p className="px-4 pb-3 font-mono text-[10px] text-stone-400">
+          Confirmation ID: {data.confirmationId}
+        </p>
+      )}
+      <p className="px-4 pb-3 text-[11px] text-muted text-center">
+        Review expires in {mmss}
+      </p>
+    </div>
+  );
+}
+
+function readableError(error: Error): string {
+  try {
+    return errorText(JSON.parse(error.message).error) ?? error.message;
+  } catch {
+    return errorText(error.message) || "Genie could not answer. Please try again.";
+  }
+}
+
+function Message({
+  message,
+  onRetryLast,
+  budget,
+  onConfirmOrder,
+  onDeclineOrder,
+  mounted,
+}: {
+  message: UIMessage;
+  onRetryLast: () => void;
+  budget: number;
+  onConfirmOrder: () => void;
+  onDeclineOrder: () => void;
+  mounted: boolean;
+}) {
+  const text = message.parts.filter(isTextUIPart).map((part) => part.text).join("\n\n");
+  const tools = message.parts.filter(isToolUIPart);
+  const hasText = text.trim().length > 0;
+  const hasToolError = tools.some((part) => part.state === "output-error");
+  const emptyAssistant = message.role === "assistant" && !hasText && tools.length === 0;
+  const preview = message.role === "assistant" ? getPreviewOutput(message) : null;
+
+  if (message.role === "user") {
+    return (
+      <p className="ml-auto w-fit max-w-[85%] rounded-2xl rounded-bl-md bg-[#EA580C] px-4 py-2.5 font-medium text-white whitespace-pre-wrap wrap-anywhere">
+        {text}
+      </p>
+    );
+  }
+
+  return (
+    <article aria-label="Genie" className="flex gap-3">
+      <span className="hidden size-8 shrink-0 place-items-center rounded-lg bg-[#EA580C]/15 text-[#EA580C] sm:flex">
+        <Flame className="size-4" aria-hidden />
+      </span>
+      <div className="min-w-0 flex-1 space-y-3">
+        <div className="flex items-start gap-2">
+          {hasText && <AssistantContent text={text} />}
+          <SpeakerButton text={stripMarkdown(text)} />
+        </div>
+        {tools.length > 0 && <ToolTrace parts={tools} />}
+        {preview && (
+          <PreviewTicket data={preview} budget={budget ?? 0} onConfirm={onConfirmOrder} onDecline={onDeclineOrder} mounted={mounted} />
+        )}
+        {(emptyAssistant || hasToolError) && (
+          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[#FBCCD1] bg-[#FDF2F2] p-2.5 text-sm text-[#9C2B2B]">
+            <span className="min-w-0 flex-1">
+              {hasToolError ? "A tool call failed, so Genie could not finish this reply." : "Genie did not return a reply."}
+            </span>
+            <button
+              onClick={onRetryLast}
+              className="rounded-lg border border-[#FBCCD1] px-3 py-1 font-medium text-[#9C2B2B] transition-all duration-150 hover:bg-[#FDF2F2] active:scale-95"
+            >
+              Retry now
+            </button>
+          </div>
+        )}
+      </div>
+    </article>
+  );
+}
+
+/** Human-readable one-line summary for a tool call. */
+function getToolSummary(part: ToolPart): string {
+  const name = getToolName(part);
+  const input = (part.input ?? {}) as Record<string, unknown>;
+  if (name === "search_restaurants") {
+    const count = typeof input.query === "string" ? `query "${input.query}"` : "all";
+    return `Search restaurants · ${count} · search_restaurants`;
+  }
+  if (name === "add_to_cart") {
+    return `Update cart · ${input.dishId ?? "dish"} × ${input.quantity ?? 1} · add_to_cart`;
+  }
+  if (name === "preview_order") return "Preview order · preview_order";
+  if (name === "place_order") return "Place order · place_order";
+  if (name === "view_cart") return "View cart · view_cart";
+  if (name === "track_order") return `Track order · ${input.orderId ?? "—"} · track_order`;
+  if (name === "cancel_order") return `Cancel order · ${input.orderId ?? "—"} · cancel_order`;
+  if (name === "get_menu") return `Get menu · ${input.restaurantId ?? "—"} · get_menu`;
+  return name;
+}
+
+function traceStatus(part: ToolPart): { label: string; className: string } {
+  if (part.state === "output-available") {
+    return { label: "GUARDRAIL PASSED", className: "bg-safe-bg text-safe border-safe/20" };
+  }
+  if (part.state !== "output-error") {
+    return { label: "RUNNING", className: "bg-surface/50 text-muted border-[#EBE7E0] motion-safe:animate-pulse" };
+  }
+  return part.errorText.startsWith("GUARDRAIL_")
+    ? { label: "GUARDRAIL BLOCKED", className: "bg-[#FDF2F2] text-[#9C2B2B] border-[#FBCCD1]/50" }
+    : { label: "FAILED", className: "bg-[#FDF6EC] text-[#9C4A0C] border-[#F3D9B4]/50" };
+}
+
+function ToolTrace({ parts }: { parts: ToolPart[] }) {
+  const hasPreview = parts.some((part) => getToolName(part) === "preview_order" && part.state === "output-available");
+  return (
+    <div className="space-y-1.5 mt-2">
+      <h3 className="text-stone-900 text-sm font-bold tracking-tight">
+        Tool & Guardrail Trace
+        <span className="ml-2 text-xs font-normal text-muted">
+          ▾ {parts.length} tool call{parts.length === 1 ? "" : "s"}
+          {hasPreview ? " · Preview order" : ""}
+        </span>
+      </h3>
+      {parts.map((part) => (
+        <TraceCard key={part.toolCallId} part={part} />
+      ))}
+    </div>
+  );
+}
+
+function TraceCard({ part }: { part: ToolPart }) {
+  const { label, className } = traceStatus(part);
+  const failed = part.state === "output-error";
+
+  return (
+    <details open={failed} className="group rounded-xl border border-[#EBE7E0] bg-[#F7F5F0] text-sm">
+      <summary className="flex list-none items-center gap-2 px-3 py-2 cursor-pointer [&::-webkit-details-marker]:hidden">
+        <ChevronDown className="size-4 shrink-0 text-muted transition-transform group-open:rotate-180" aria-hidden />
+        <span className="min-w-0 flex-1 truncate text-xs text-stone-700 sm:text-sm">{getToolSummary(part)}</span>
+        <code className="hidden shrink-0 font-mono text-[10px] text-muted mono md:block">{getToolName(part)}</code>
+        <span className={clsx("shrink-0 rounded-md px-2 py-0.5 text-[10px] font-semibold sm:text-[11px]", className)}>
+          {label}
+        </span>
+      </summary>
+      <div className="space-y-2 border-t border-[#EBE7E0] p-3">
+        {failed && <p className="text-[#9C2B2B]">{part.errorText}</p>}
+        <Json title="Input" value={part.input} />
+        {part.state === "output-available" && <Json title="Result" value={part.output} />}
+      </div>
+    </details>
+  );
+}
+
+function Json({ title, value }: { title: string; value: unknown }) {
+  return (
+    <div>
+      <p className="mb-1 text-xs text-muted">{title}</p>
+      <pre className="max-h-56 overflow-auto rounded-lg border border-[#EBE7E0] bg-black/5 p-2 font-mono text-xs text-muted mono">
+        {JSON.stringify(value ?? {}, null, 2)}
+      </pre>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Left column — composer / input bar                                 */
+/* ------------------------------------------------------------------ */
+
+function Composer({
+  busy,
+  disabled,
+  micSupported,
+  voiceListening,
+  voiceTranscript,
+  mounted,
+  onStartVoice,
+  onStopVoice,
+  onSend,
+  onStop,
+}: {
+  busy: boolean;
+  disabled: boolean;
+  micSupported: boolean;
+  voiceListening: boolean;
+  voiceTranscript: string;
+  mounted: boolean;
+  onStartVoice: () => void;
+  onStopVoice: () => void;
+  onSend: (text: string) => void;
+  onStop: () => void;
+}) {
+  const [input, setInput] = useState("");
+  const [placeholderIndex, setPlaceholderIndex] = useState(0);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const canSend = !busy && !disabled && input.trim() !== "";
+
+  useEffect(() => {
+    if (!mounted) return;
+    const id = setInterval(() => setPlaceholderIndex((i) => (i + 1) % INPUT_PLACEHOLDERS.length), 3200);
+    return () => clearInterval(id);
+  }, [mounted]);
+
+  const placeholder = INPUT_PLACEHOLDERS[placeholderIndex];
+
+  function submit() {
+    if (!canSend) return;
+    onSend(input.trim());
+    setInput("");
+  }
+
+  return (
+    <form
+      onSubmit={(event) => {
+        event.preventDefault();
+        submit();
+      }}
+      className="shrink-0 pt-2 pb-1"
+    >
+      <div className="max-w-2xl mx-auto w-full rounded-full bg-white border border-[#E5E0D8] px-3 py-1.5 shadow-xs flex items-center gap-2">
+        <button
+          type="button"
+          onClick={() => {
+            /* quick presets: focus input */
+            textareaRef.current?.focus();
+          }}
+          aria-label="Quick presets"
+          title="Quick presets"
+          className="shrink-0 grid size-9 place-items-center rounded-full text-muted hover:bg-surface hover:text-stone-900"
+        >
+          <Sparkles className="size-4" aria-hidden />
+        </button>
+        <textarea
+          ref={textareaRef}
+          value={input}
+          onChange={(event) => setInput(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              submit();
+            }
+          }}
+          rows={1}
+          maxLength={2000}
+          aria-label="Message Genie"
+          placeholder={placeholder}
+          className="min-w-0 flex-1 resize-none bg-transparent py-1.5 text-sm text-ink placeholder:text-stone-400 focus:outline-none"
+        />
+        {micSupported ? (
+          <button
+            type="button"
+            onClick={voiceListening ? onStopVoice : onStartVoice}
+            aria-pressed={voiceListening}
+            aria-label={voiceListening ? "Stop listening" : "Voice input"}
+            title={voiceListening ? "Stop listening" : "Voice input"}
+            className={clsx(
+              "grid size-9 shrink-0 place-items-center rounded-full border transition-all duration-150 active:scale-95",
+              voiceListening
+                ? "bg-rose-600 text-white border-rose-600 animate-pulse"
+                : "bg-white text-stone-600 border-[#EBE7E0] hover:bg-surface",
+            )}
+          >
+            {voiceListening ? <MicOff className="size-4" aria-hidden /> : <Mic className="size-4" aria-hidden />}
+          </button>
+        ) : null}
+        {busy ? (
+          <button
+            type="button"
+            onClick={onStop}
+            aria-label="Stop"
+            className="grid h-9 w-9 shrink-0 place-items-center rounded-full text-[#EA580C] transition-all duration-150 active:scale-95 motion-safe:animate-pulse"
+          >
+            <Square className="size-4 fill-current" aria-hidden />
+          </button>
+        ) : (
+          <button
+            type="submit"
+            disabled={!canSend}
+            aria-label="Send"
+            className="grid h-10 w-10 shrink-0 place-items-center rounded-full bg-[#EA580C] text-white transition-all hover:bg-[#C2410C] active:scale-95 disabled:opacity-40"
+          >
+            <ArrowRight className="size-4" aria-hidden />
+          </button>
+        )}
+      </div>
+      {voiceTranscript && (
+        <p className="text-[11px] text-muted mono truncate">{voiceTranscript}</p>
+      )}
+      <p className="text-[11px] text-[#78716C] text-center mt-1.5">
+        Simulated orders only. No real payments or deliveries.
+      </p>
+    </form>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Right column — cart card                                           */
+/* ------------------------------------------------------------------ */
+
+function EmptyCartBagIcon({ className }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 64 64" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden>
+      {/* Shopping bag */}
+      <path d="M16 22L12 30v14a10 10 0 0 0 10 10h14a10 10 0 0 0 10-10V30l-4-8" />
+      <path d="M24 22a8 8 0 0 1 16 0" />
+      {/* Ribbon */}
+      <path d="M30 22v30M34 22v30" />
+      {/* Veggies spilling */}
+      <circle cx="20" cy="48" r="5" fill="#34D399" stroke="none" />
+      <circle cx="32" cy="52" r="5" fill="#FBBF24" stroke="none" />
+      <circle cx="44" cy="48" r="5" fill="#FB7185" stroke="none" />
+      <circle cx="28" cy="58" r="4" fill="#F87171" stroke="none" />
+      <path d="M20 40l3 3M40 40l-3 3M24 44l4 4" />
+    </svg>
+  );
+}
+
+function CartCard({
+  cart,
+  busy,
+  onRefresh,
+  onClear,
+  onAdjust,
+  onReviewOrder,
+  onShare,
+}: {
+  cart: Cart | null;
+  busy: boolean;
+  onRefresh: () => void;
+  onClear: () => void;
+  onAdjust: (dishId: string, delta: number) => void;
+  onReviewOrder: () => void;
+  onShare: () => void;
+}) {
+  return (
+    <section aria-label="Cart" className="card p-4 border border-[#EBE7E0]">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h2 className="text-stone-900 text-base font-bold tracking-tight">Your cart</h2>
+          {cart?.restaurant && (
+            <p className="truncate text-sm text-muted">{cart.restaurant.name}, about {cart.restaurant.etaMinutes} min</p>
+          )}
+        </div>
+        <div className="flex items-center gap-1">
+          <button
+            onClick={onShare}
+            aria-label="Share cart link"
+            className="rounded-lg border border-[#EBE7E0] p-2 text-muted hover:border-[#EA580C] hover:text-stone-900"
+            title="Copy share link"
+          >
+            <Link2 className="size-4" aria-hidden />
+          </button>
+          <button
+            onClick={onRefresh}
+            disabled={busy}
+            aria-label="Refresh cart and orders"
+            className="rounded-lg border border-[#EBE7E0] p-2 text-muted hover:border-[#EA580C] hover:text-stone-900 disabled:opacity-40"
+          >
+            <RefreshCw className={clsx("size-4", busy && "motion-safe:animate-spin")} aria-hidden />
+          </button>
+        </div>
+      </div>
+
+      {!cart ? (
+        <div className="mt-4 h-24 rounded-xl bg-[#F7F5F0] animate-pulse" />
+      ) : cart.items.length === 0 ? (
+        <div className="mt-4 flex flex-col items-center gap-2 text-center">
+          <EmptyCartBagIcon className="h-24 w-24 text-[#EA580C]" />
+          <p className="font-bold text-stone-900">Your cart is empty</p>
+          <p className="text-sm text-muted">Ask Genie for a recommendation or explore nearby restaurants.</p>
+        </div>
+      ) : (
+        <>
+          <div className="flex items-center justify-between mb-2">
+            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-muted uppercase tracking-wider">
+              Items
+              <span className="grid size-5 place-items-center rounded-full bg-[#EA580C] text-[10px] font-bold text-white">
+                {cart.items.reduce((sum, i) => sum + i.quantity, 0)}
+              </span>
+            </span>
+            <button
+              onClick={onClear}
+              disabled={busy}
+              className="text-xs font-medium text-[#9C2B2B] hover:bg-[#FDF2F2] px-2 py-1 rounded disabled:opacity-40"
+            >
+              Clear
+            </button>
+          </div>
+          <ul className="mt-2 space-y-2.5 text-sm">
+            {cart.items.map((item) => (
+              <li key={item.dishId} className="flex items-center gap-2.5">
+                <DietMark diet={item.diet} />
+                <span className="min-w-0 flex-1 text-ink">{item.name}</span>
+                <div className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#EBE7E0]">
+                  <button
+                    onClick={() => onAdjust(item.dishId, -1)}
+                    disabled={busy}
+                    aria-label={`Decrease ${item.name}`}
+                    className="grid size-6 place-items-center rounded-l-lg text-ink hover:bg-surface disabled:opacity-40"
+                  >
+                    <Minus className="size-3.5" aria-hidden />
+                  </button>
+                  <span className="w-5 text-center tabular-nums font-semibold text-ink">{item.quantity}</span>
+                  <button
+                    onClick={() => onAdjust(item.dishId, 1)}
+                    disabled={busy}
+                    aria-label={`Increase ${item.name}`}
+                    className="grid size-6 place-items-center rounded-r-lg text-ink hover:bg-surface disabled:opacity-40"
+                  >
+                    <Plus className="size-3.5" aria-hidden />
+                  </button>
+                </div>
+                <span className="w-16 shrink-0 text-right tabular-nums font-mono text-xs mono">{rupees(item.lineTotal)}</span>
+              </li>
+            ))}
+          </ul>
+          <dl className="mt-4 space-y-1.5 border-t border-[#EBE7E0] pt-3 text-sm tabular-nums">
+            <Row label="Subtotal" value={cart.subtotal} />
+            <Row label="Delivery fee" value={cart.deliveryFee} />
+            <div className="flex justify-between pt-1 text-base font-bold text-ink">
+              <dt>Total</dt>
+              <dd className="font-mono mono">{rupees(cart.total)}</dd>
+            </div>
+          </dl>
+          <HighValueMeter total={cart.total} />
+          <button
+            onClick={onReviewOrder}
+            disabled={busy}
+            className="mt-4 inline-flex h-10 w-full items-center justify-center gap-1.5 rounded-xl bg-[#EA580C] px-4 text-sm font-semibold text-white transition-all hover:bg-[#C2410C] active:scale-95 disabled:opacity-40"
+          >
+            Review order
+          </button>
+        </>
+      )}
+    </section>
+  );
+}
+
+function Row({ label, value }: { label: string; value: number }) {
+  return (
+    <div className="flex justify-between text-muted">
+      <dt>{label}</dt>
+      <dd>{rupees(value)}</dd>
+    </div>
+  );
+}
+
+function DietMark({ diet }: { diet: string }) {
+  const [label, color] =
+    diet === "veg" ? ["Veg", "text-safe"] : diet === "nonveg" ? ["Non-veg", "text-[#9C2B2B]"] : ["Egg", "text-[#9C740C]"];
+  return (
+    <span role="img" aria-label={label} className={clsx("grid size-4 shrink-0 place-items-center rounded-sm border border-current", color)}>
+      <span className="size-2 rounded-full bg-current" />
+    </span>
+  );
+}
+
+function HighValueMeter({ total }: { total: number }) {
+  const exceeded = total > HIGH_VALUE_LIMIT;
+  const percent = Math.min(100, (total / HIGH_VALUE_LIMIT) * 100);
+  return (
+    <div className="mt-4 text-xs">
+      <div className="flex justify-between text-muted">
+        <span>₹2,000 safety limit</span>
+        <span className="tabular-nums font-mono mono">{rupees(total)} / {rupees(HIGH_VALUE_LIMIT)}</span>
+      </div>
+      <div
+        role="meter"
+        aria-label="₹2,000 safety limit"
+        aria-valuemin={0}
+        aria-valuemax={HIGH_VALUE_LIMIT}
+        aria-valuenow={Math.min(total, HIGH_VALUE_LIMIT)}
+        className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-[#F7F5F0]"
+      >
+        <div
+          style={{ width: `${percent}%` }}
+          className={clsx("h-full rounded-full transition-[width] duration-500", exceeded ? "bg-[#9C2B2B]" : percent >= 75 ? "bg-[#EA580C]" : "bg-safe")}
+        />
+      </div>
+      <p className={clsx("mt-1.5", exceeded ? "text-[#9C2B2B]" : "text-muted")}>
+        {exceeded
+          ? "Above the safety limit: this order needs a second confirmation."
+          : "Orders above ₹2,000 need a second confirmation."}
+      </p>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Explore tab — searchable safe restaurants with 1-click Add          */
+/* ------------------------------------------------------------------ */
+
+function ExploreView({
+  restaurants,
+  loading,
+  query,
+  onQueryChange,
+  onAdd,
+  city,
+}: {
+  restaurants: RestaurantHit[];
+  loading: boolean;
+  query: string;
+  onQueryChange: (value: string) => void;
+  onAdd: (dishId: string) => void;
+  city: string;
+}) {
+  const [filter, setFilter] = useState<ExploreFilter>("all");
+  const [vegOnly, setVegOnly] = useState(false);
+
+  const filtered = restaurants.filter((restaurant) => {
+    const safe = restaurant.sampleDishes.filter((dish) => !vegOnly || dish.diet === "veg");
+    if (safe.length === 0) return false;
+    if (filter === "veg" && !safe.some((d) => d.diet === "veg")) return false;
+    if (filter === "spicy" && !safe.some((d) => d.spiceLevel === "spicy")) return false;
+    if (filter === "cheap" && !safe.some((d) => d.price <= 300)) return false;
+    return true;
+  });
+
+  return (
+    <div className="flex min-h-0 w-full flex-col items-center overflow-y-auto">
+      <div className="w-full max-w-4xl flex flex-col items-center text-center">
+        <div className="flex flex-col items-center gap-3">
+          <h2 className="text-stone-900 text-base font-bold tracking-tight">Explore</h2>
+          <p className="text-sm text-muted">Exploring top safe dishes in {city}</p>
+        </div>
+
+        <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-stone-400" aria-hidden />
+            <input
+              value={query}
+              onChange={(event) => onQueryChange(event.target.value)}
+              placeholder="Search restaurants or dishes…"
+              aria-label="Search restaurants"
+              className="w-full rounded-xl border border-[#E5E0D8] bg-white py-2 pl-9 pr-3 text-sm text-ink placeholder:text-stone-400 focus:border-[#EA580C] focus:outline-none sm:w-64"
+            />
+          </div>
+          <button
+            onClick={() => setVegOnly((v) => !v)}
+            aria-pressed={vegOnly}
+            className={clsx(
+              "h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition-all duration-150 active:scale-95",
+              vegOnly
+                ? "bg-safe text-white border-safe"
+                : "bg-white text-stone-700 border-[#EBE7E0] hover:bg-surface",
+            )}
+          >
+            <Leaf className="size-3.5" aria-hidden />
+            Veg
+          </button>
+        </div>
+
+        <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+          {EXPLORE_FILTERS.map((option) => (
+            <button
+              key={option.id}
+              onClick={() => setFilter(option.id)}
+              aria-pressed={filter === option.id}
+              className={clsx(
+                "rounded-full border px-3 py-1 text-xs font-semibold transition-all duration-150 active:scale-95",
+                filter === option.id
+                  ? "bg-[#EA580C] text-white border-[#EA580C]"
+                  : "bg-white text-stone-600 border-[#EBE7E0] hover:bg-orange-50/60",
+              )}
+            >
+              {option.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="w-full max-w-4xl px-1 pb-4 pt-6">
+        {loading ? (
+          <div className="grid gap-4 sm:grid-cols-2">
+            {[0, 1, 2, 3].map((i) => (
+              <div key={i} className="h-40 animate-pulse rounded-2xl bg-[#F7F5F0]" />
+            ))}
+          </div>
+        ) : filtered.length === 0 ? (
+          <p className="py-12 text-center text-sm text-muted">No open places match that search. Try a different dish or filter.</p>
+        ) : (
+          <div className="grid gap-4 sm:grid-cols-2">
+            {filtered.map((restaurant) => (
+              <article
+                key={restaurant.id}
+                className="flex flex-col rounded-2xl border border-[#EBE7E0] bg-white p-4 shadow-xs transition-all duration-150 hover:border-[#EA580C]"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <h3 className="font-bold text-stone-900">{restaurant.name}</h3>
+                    <p className="text-xs text-stone-600">
+                      {restaurant.cuisine} · {restaurant.city} · ★ {restaurant.rating.toFixed(1)}
+                    </p>
+                  </div>
+                  <span
+                    className={clsx(
+                      "shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold",
+                      restaurant.isOpen ? "bg-safe-bg text-safe border border-safe/40" : "bg-[#F7F5F0] text-stone-500 border border-[#EBE7E0]",
+                    )}
+                  >
+                    {restaurant.isOpen ? "Open" : "Closed"}
+                  </span>
+                </div>
+
+                <ul className="mt-3 space-y-3 border-t border-dashed border-[#EBE7E0] pt-3">
+                  {restaurant.sampleDishes.slice(0, 3).map((dish) => (
+                    <li key={dish.id} className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={clsx(
+                              "size-2 shrink-0 rounded-full",
+                              dish.diet === "veg" ? "bg-safe" : dish.diet === "nonveg" ? "bg-[#9C2B2B]" : "bg-[#9C740C]",
+                            )}
+                            aria-hidden
+                          />
+                          <span className="text-sm font-semibold text-stone-900">{dish.name}</span>
+                          <span className="rounded bg-[#F7F5F0] px-1.5 py-0.5 text-[10px] font-semibold text-stone-600">
+                            {dish.spiceLevel}
+                          </span>
+                        </div>
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                          <span className="rounded-md bg-orange-50 px-2 py-0.5 text-[11px] font-bold text-[#C2410C] tabular-nums">
+                            ₹{dish.price}
+                          </span>
+                          <span className="inline-flex items-center gap-1 rounded-md bg-[#F7F5F0] px-2 py-0.5 text-[11px] font-semibold text-stone-600">
+                            <Clock className="size-3" aria-hidden /> {restaurant.etaMinutes || 28} mins
+                          </span>
+                          <span className="inline-flex items-center gap-1 rounded-md bg-[#F7F5F0] px-2 py-0.5 text-[11px] font-semibold text-stone-600">
+                            <MapPin className="size-3" aria-hidden /> {(restaurant.distanceKm ?? 2.4).toFixed(1)} km
+                          </span>
+                        </div>
+                      </div>
+                      <button
+                        onClick={() => onAdd(dish.id)}
+                        aria-label={`Add ${dish.name} to cart`}
+                        className="inline-flex h-9 shrink-0 items-center gap-1 rounded-xl bg-[#EA580C] px-3 text-xs font-semibold text-white transition-all hover:bg-[#C2410C] active:scale-95"
+                      >
+                        <Plus className="size-3.5" aria-hidden />
+                        Add to cart
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+
+                {restaurant.dishesHiddenForSafety && restaurant.dishesHiddenForSafety > 0 && (
+                  <p className="mt-2 text-[11px] text-amber-700">
+                    {restaurant.dishesHiddenForSafety} dish(s) hidden for safety
+                  </p>
+                )}
+              </article>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Orders tab                                                         */
+/* ------------------------------------------------------------------ */
+
+function OrdersView({
+  orders,
+  busy,
+  onCancel,
+  onStartOrdering,
+}: {
+  orders: Order[];
+  busy: boolean;
+  onCancel: (id: string) => void;
+  onStartOrdering: () => void;
+}) {
+  const active = orders.filter(isActive);
+  const past = orders.filter((order) => !isActive(order));
+
+  return (
+    <div className="flex min-h-0 w-full flex-col items-center overflow-y-auto">
+      <div className="flex w-full max-w-3xl flex-col items-center">
+        <div className="text-center">
+          <h2 className="text-stone-900 text-base font-bold tracking-tight">Your Live & Past Orders</h2>
+          <p className="text-sm text-muted">Track your order in real time and review past deliveries.</p>
+        </div>
+
+        {orders.length === 0 ? (
+          <div className="mt-6 flex w-full max-w-md flex-col items-center gap-4 rounded-2xl border border-[#EBE7E0] bg-white p-8 text-center">
+            <ShoppingBag className="size-12 text-[#EA580C]/40" aria-hidden />
+            <p className="font-semibold text-stone-900">No orders yet</p>
+            <p className="text-sm text-muted">When you place your first order, it will show up here with live tracking.</p>
+            <button
+              onClick={onStartOrdering}
+              className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl bg-[#EA580C] px-4 text-sm font-semibold text-white transition-all hover:bg-[#C2410C] active:scale-95"
+            >
+              Start ordering with Genie
+            </button>
+          </div>
+        ) : (
+          <>
+            <div className="mt-6 w-full">
+              <h3 className="text-stone-900 text-sm font-bold tracking-tight">Live orders</h3>
+              {active.length === 0 ? (
+                <p className="mt-2 text-sm text-muted">No active orders right now.</p>
+              ) : (
+                <div className="mt-3 space-y-4">
+                  {active.map((order) => (
+                    <article key={order.id} className="rounded-xl border border-[#EBE7E0] bg-[#F7F5F0] p-3">
+                      <OrderSummary order={order} />
+                      <ProgressBar status={order.status} />
+                      {canCancel(order) && (
+                        <button
+                          onClick={() => onCancel(order.id)}
+                          disabled={busy}
+                          className="mt-4 w-full rounded-lg border border-[#FBCCD1]/50 py-1.5 text-sm font-medium text-[#9C2B2B] hover:bg-[#FDF2F2] disabled:opacity-40"
+                        >
+                          Cancel
+                        </button>
+                      )}
+                    </article>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="mt-6 w-full">
+              <h3 className="text-stone-900 text-sm font-bold tracking-tight">Past orders</h3>
+              {past.length === 0 ? (
+                <p className="mt-2 text-sm text-muted">No past orders yet.</p>
+              ) : (
+                <ul className="mt-2 divide-y divide-[#EBE7E0] rounded-xl border border-[#EBE7E0] bg-white">
+                  {past.slice(0, 20).map((order) => (
+                    <li key={order.id} className="px-4 py-3">
+                      <OrderSummary order={order} />
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Right column — preferences card                                    */
+/* ------------------------------------------------------------------ */
+
+function PreferencesCard({ user, onEdit }: { user: Profile; onEdit: () => void }) {
+  return (
+    <section aria-label="Preferences" className="card p-4 border border-[#EBE7E0]">
+      <div className="flex items-center justify-between mb-3">
+        <h2 className="text-stone-900 text-base font-bold tracking-tight">Your preferences</h2>
+        <button onClick={onEdit} className="rounded-lg border border-[#EBE7E0] bg-white px-3 py-1.5 text-xs font-semibold text-ink transition-all duration-150 hover:border-[#EA580C] hover:bg-surface active:scale-95">
+          Edit
+        </button>
+      </div>
+      <div className="space-y-2.5 text-sm">
+        <div className="flex items-start gap-2.5">
+          <UtensilsCrossed className="mt-0.5 size-4 shrink-0 text-[#C2410C]" aria-hidden />
+          <div className="min-w-0">
+            <p className="text-muted text-xs">Diet</p>
+            <p className="font-medium text-stone-900">{DIET_LABELS[user.diet] ?? user.diet}</p>
+          </div>
+        </div>
+        <div className="flex items-start gap-2.5">
+          <ShieldAlert className="mt-0.5 size-4 shrink-0 text-safe" aria-hidden />
+          <div className="min-w-0">
+            <p className="text-muted text-xs">Allergens</p>
+            <p className="font-medium text-stone-900">{user.allergens.length > 0 ? user.allergens.join(", ") : "None"}</p>
+          </div>
+        </div>
+        <div className="flex items-start gap-2.5">
+          <Wallet className="mt-0.5 size-4 shrink-0 text-safe" aria-hidden />
+          <div className="min-w-0">
+            <p className="text-muted text-xs">Budget</p>
+            <p className="font-mono font-medium text-stone-900">{rupees(user.budget)}</p>
+          </div>
+        </div>
+        <div className="flex items-start gap-2.5">
+          <MapPin className="mt-0.5 size-4 shrink-0 text-[#C2410C]" aria-hidden />
+          <div className="min-w-0">
+            <p className="text-muted text-xs">Address</p>
+            <p className="font-medium text-stone-900">{user.address || "—"}</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Right column — order tracker                                       */
+/* ------------------------------------------------------------------ */
+
+function OrderTracker({ orders, busy, onCancel, onConnect }: { orders: Order[]; busy: boolean; onCancel: (id: string) => void; onConnect: () => void }) {
+  const active = orders.filter(isActive);
+  const past = orders.filter((order) => !isActive(order)).slice(0, 5);
+
+  return (
+    <section aria-label="Orders" className="card p-4 border border-[#EBE7E0]">
+      <h2 className="text-stone-900 text-base font-bold tracking-tight">Order tracker</h2>
+      {orders.length === 0 && (
+        <p className="mt-3 text-sm text-muted">No orders yet. Once you confirm a bill, you can follow the order here.</p>
+      )}
+
+      {active.map((order) => (
+        <article key={order.id} className="mt-4 rounded-xl border border-[#EBE7E0] bg-white p-3">
+          <OrderSummary order={order} />
+          <ProgressBar status={order.status} />
+          {canCancel(order) && (
+            <button
+              onClick={() => onCancel(order.id)}
+              disabled={busy}
+              className="mt-4 w-full rounded-lg border border-[#FBCCD1]/50 py-1.5 text-sm font-medium text-[#9C2B2B] hover:bg-[#FDF2F2] disabled:opacity-40"
+            >
+              Cancel
+            </button>
+          )}
+        </article>
+      ))}
+
+      {past.length > 0 && (
+        <>
+          <h3 className="mt-5 text-xs font-semibold text-muted uppercase tracking-wider">Past orders</h3>
+          <ul className="mt-2 divide-y divide-[#EBE7E0]">
+            {past.map((order) => (
+              <li key={order.id} className="py-2.5">
+                <OrderSummary order={order} />
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+
+      <button
+        onClick={onConnect}
+        className="mt-4 inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-xl border border-[#EBE7E0] bg-white px-3 text-xs font-semibold text-stone-700 transition-all duration-150 hover:border-[#EA580C] hover:bg-orange-50 active:scale-95"
+      >
+        <Sparkles className="size-3.5" aria-hidden />
+        Connect an AI assistant
+      </button>
+    </section>
+  );
+}
+
+function OrderSummary({ order }: { order: Order }) {
+  const time = new Date(order.createdAt).toLocaleString("en-IN", {
+    day: "numeric",
+    month: "short",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+  return (
+    <div className="flex items-start justify-between gap-3 text-sm">
+      <div className="min-w-0">
+        <p className="truncate font-medium text-ink">{order.items[0]?.restaurantName}</p>
+        <p className="text-xs text-muted">{order.items.map((item) => `${item.quantity} x ${item.name}`).join(", ")}</p>
+        <p className="mt-0.5 text-xs text-muted">{time}</p>
+      </div>
+      <div className="shrink-0 text-right">
+        <p className="font-medium tabular-nums text-ink">{rupees(order.totalAmount)}</p>
+        <p
+          className={clsx(
+            "text-xs font-medium",
+            order.status === "CANCELLED" ? "text-[#9C2B2B]" : order.status === "DELIVERED" ? "text-safe" : "text-[#EA580C]",
+          )}
+        >
+          {order.status.replaceAll("_", " ")}
+        </p>
+      </div>
+    </div>
+  );
+}
+
+function ProgressBar({ status }: { status: string }) {
+  const current = STEPS.findIndex((step) => step.status === status);
+  return (
+    <div className="relative mt-4">
+      <div className="absolute inset-x-[10%] top-2.5 h-[1px] border-[#EBE7E0]">
+        <div
+          style={{ width: `${(current / (STEPS.length - 1)) * 100}%` }}
+          className="h-full bg-safe"
+        />
+      </div>
+      <ol className="relative grid grid-cols-5">
+        {STEPS.map((step, index) => (
+          <li
+            key={step.status}
+            aria-current={index === current ? "step" : undefined}
+            className="flex flex-col items-center gap-1.5 text-center text-[11px]"
+          >
+            <span
+              className={clsx(
+                "grid size-5 place-items-center rounded-full border transition-colors duration-500",
+                index < current ? "border-safe bg-safe text-white" : index === current ? "border-[#EA580C] bg-[#EA580C] text-white motion-safe:animate-pulse" : "border-[#EBE7E0] bg-white",
+              )}
+            >
+              {index < current && <Check className="size-3" strokeWidth={3} aria-hidden />}
+            </span>
+            {step.label}
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Header — MCP endpoint modal (backdrop + Esc + click-outside)        */
+/* ------------------------------------------------------------------ */
+
+function McpModal({ token, onClose }: { token: string; onClose: () => void }) {
+  const cursorConfig = JSON.stringify(
+    {
+      mcpServers: {
+        "twiggy-genie": {
+          url: MCP_ENDPOINT,
+          headers: { Authorization: `Bearer ${token}` },
+        },
+      },
+    },
+    null,
+    2,
+  );
+  const claudeConfig = JSON.stringify(
+    {
+      mcpServers: {
+        "twiggy-genie": {
+          command: "npx",
+          args: ["-y", "mcp-remote", MCP_ENDPOINT, "--header", "Authorization:${AUTH_HEADER}"],
+          env: { AUTH_HEADER: `Bearer ${token}` },
+        },
+      },
+    },
+    null,
+    2,
+  );
+
+  const copy = (text: string) => {
+    try {
+      void navigator.clipboard.writeText(text);
+    } catch {}
+  };
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        onClose();
+      }
+    }
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/40 backdrop-blur-md p-4 transition-opacity" onClick={onClose}>
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="MCP endpoint"
+        onClick={(event) => event.stopPropagation()}
+        className="max-h-[90dvh] w-[calc(100%-1.5rem)] max-w-lg overflow-y-auto rounded-2xl border border-[#EBE7E0] bg-white text-ink p-5 shadow-sm"
+      >
+        <div className="flex items-center justify-between">
+          <h2 className="text-stone-900 text-base font-bold tracking-tight">MCP endpoint</h2>
+          <button
+            aria-label="Close"
+            onClick={onClose}
+            className="rounded-lg p-1.5 text-muted hover:bg-[#F7F5F0] hover:text-ink"
+          >
+            <X className="size-5" aria-hidden />
+          </button>
+        </div>
+
+        <div className="mt-4 space-y-4">
+          <div>
+            <p className="text-xs font-semibold text-muted uppercase tracking-wider">Endpoint</p>
+            <div className="mt-1 flex gap-2">
+              <span
+                title={MCP_ENDPOINT}
+                className="flex-1 rounded-xl border border-[#EBE7E0] bg-[#F7F5F0] px-3 py-2 text-sm font-mono mono truncate"
+              >
+                {MCP_ENDPOINT}
+              </span>
+              <button
+                onClick={() => copy(MCP_ENDPOINT)}
+                aria-label="Copy endpoint"
+                className="rounded-lg border border-[#EBE7E0] bg-white px-2.5 py-2 text-xs font-medium text-ink hover:bg-surface"
+              >
+                <Copy className="size-4" aria-hidden />
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <p className="text-xs font-semibold text-muted uppercase tracking-wider">Bearer token</p>
+            <div className="mt-1 flex gap-2">
+              <span
+                title={token}
+                className="flex-1 rounded-xl border border-[#EBE7E0] bg-[#F7F5F0] px-3 py-2 text-sm font-mono mono truncate"
+              >
+                {token}
+              </span>
+              <button
+                onClick={() => copy(token)}
+                aria-label="Copy bearer token"
+                className="rounded-lg border border-[#EBE7E0] bg-white px-2.5 py-2 text-xs font-medium text-ink hover:bg-surface"
+              >
+                <Copy className="size-4" aria-hidden />
+              </button>
+            </div>
+            <p className="mt-1 text-xs text-muted">Add as `Authorization: Bearer &lt;token&gt;` on every request.</p>
+          </div>
+
+          <div>
+            <p className="text-xs font-semibold text-muted uppercase tracking-wider">Cursor (.cursor/mcp.json)</p>
+            <ConfigBlock label="Cursor" config={cursorConfig} onCopy={() => copy(cursorConfig)} />
+          </div>
+
+          <div>
+            <p className="text-xs font-semibold text-muted uppercase tracking-wider">Claude Desktop</p>
+            <ConfigBlock label="Claude Desktop" config={claudeConfig} onCopy={() => copy(claudeConfig)} />
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ConfigBlock({ label, config, onCopy }: { label: string; config: string; onCopy: () => void }) {
+  return (
+    <div className="mt-1 flex gap-2">
+      <span className="flex-1 rounded-xl border border-[#EBE7E0] bg-black/5 px-3 py-2 text-xs font-mono mono overflow-auto max-h-[200px]">
+        {config}
+      </span>
+      <button
+        onClick={onCopy}
+        aria-label={`Copy ${label} config`}
+        className="rounded-lg border border-[#EBE7E0] bg-white px-2.5 py-2 text-xs font-medium text-ink hover:bg-surface"
+      >
+        <Copy className="size-4" aria-hidden />
+      </button>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Header — profile / demo-switcher / auth dialog                     */
+/* ------------------------------------------------------------------ */
+
+const CITIES = ["Bengaluru", "Chennai", "Delhi", "Hyderabad", "Mumbai", "Pune"];
+const COMMON_ALLERGENS = ["peanuts", "tree nuts", "dairy", "gluten", "soy", "eggs", "shellfish", "fish"];
+
+const TABS = { demo: "Demo profiles", edit: "Edit profile", signup: "Sign Up", login: "Log In" };
+type Tab = keyof typeof TABS;
+
+interface ProfileDialogProps {
+  session: Session;
+  onSwitchDemo: (token: string) => Promise<void>;
+  onLogin: (session: Session) => Promise<void>;
+  onSaved: (user: Profile) => void;
+  onClose: () => void;
+}
+
+function ProfileDialog({
+  session,
+  onSwitchDemo,
+  onLogin,
+  onSaved,
+  onClose,
+}: ProfileDialogProps) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [tab, setTab] = useState<Tab>("demo");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    dialog.current?.showModal();
+  }, []);
+
+  function openTab(next: Tab) {
+    setTab(next);
+    setError(null);
+  }
+
+  async function run(action: () => Promise<void>) {
+    setBusy(true);
+    setError(null);
+    try {
+      await action();
+    } catch (err) {
+      setError((err as Error).message);
+    }
+    setBusy(false);
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/40 backdrop-blur-md p-4 transition-opacity" onClick={onClose}>
+      <dialog
+        ref={dialog}
+        aria-label="Switch or edit profile"
+        onClose={onClose}
+        onClick={(event) => event.stopPropagation()}
+        className="m-auto max-h-[90dvh] w-[calc(100%-1.5rem)] max-w-lg rounded-2xl border border-[#EBE7E0] bg-white text-ink p-5 shadow-sm"
+      >
+        <div className="flex items-center justify-between mb-5">
+          <h2 className="text-stone-900 text-base font-bold tracking-tight">Your profile</h2>
+          <button
+            aria-label="Close"
+            onClick={() => dialog.current?.close()}
+            className="rounded-lg p-1.5 text-muted hover:bg-[#F7F5F0] hover:text-ink"
+          >
+            <X className="size-5" aria-hidden />
+          </button>
+        </div>
+
+        <div
+          role="tablist"
+          aria-label="Profile options"
+          className="flex gap-3 overflow-x-auto sm:gap-4 border-b border-[#EBE7E0] [scrollbar-width:none] mb-5"
+        >
+          {(Object.keys(TABS) as Tab[]).map((name) => (
+            <button
+              key={name}
+              role="tab"
+              aria-selected={tab === name}
+              onClick={() => openTab(name)}
+              className={clsx(
+                "shrink-0 border-b-2 pb-2 text-sm font-semibold transition-all duration-150 active:scale-95",
+                tab === name ? "border-[#EA580C] text-stone-900" : "border-transparent text-stone-500 hover:text-stone-900",
+              )}
+            >
+              {TABS[name]}
+            </button>
+          ))}
+        </div>
+
+        {error && (
+          <p role="alert" className="mb-4 rounded-xl border border-[#FBCCD1] bg-[#FDF2F2] p-3 text-sm text-[#9C2B2B]">
+            {error}
+          </p>
+        )}
+
+        {tab === "demo" && (
+          <ul className="space-y-2">
+            {DEMO_USERS.map((demo) => (
+              <li key={demo.token}>
+                <button
+                  disabled={busy}
+                  aria-pressed={demo.token === session.token}
+                  onClick={() =>
+                    run(async () => {
+                      await onSwitchDemo(demo.token);
+                      dialog.current?.close();
+                    })
+                  }
+                  className={clsx(
+                    "w-full rounded-xl border px-4 py-3 text-left transition-all duration-150 hover:border-[#EA580C] active:scale-[0.99] disabled:opacity-40",
+                    demo.token === session.token ? "border-[#EA580C] bg-orange-50/60" : "border-[#EBE7E0] bg-white hover:bg-orange-50/60",
+                  )}
+                >
+                  <span className="block font-medium text-ink">
+                    {demo.label} ({demo.city})
+                  </span>
+                  <span className="text-sm text-muted">
+                    {DIET_LABELS[demo.diet]}, budget {rupees(demo.budget)}, allergens: {demo.allergens.join(", ") || "None"}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+
+        {tab === "edit" && (
+          <ProfileForm
+            key={session.token}
+            user={session.user}
+            busy={busy}
+            onSubmit={(profile) =>
+              run(async () => {
+                const { user } = await api<{ user: Profile }>("/api/me", session.token, {
+                  method: "PATCH",
+                  body: profile,
+                });
+                onSaved(user);
+                dialog.current?.close();
+              })
+            }
+          />
+        )}
+
+        {(tab === "signup" || tab === "login") && (
+          <AccountForm
+            key={tab}
+            mode={tab}
+            busy={busy}
+            onSubmit={(body) =>
+              run(async () => {
+                await onLogin(await api<Session>(`/api/auth/${tab}`, undefined, { method: "POST", body }));
+                if (tab === "signup") openTab("edit");
+                else dialog.current?.close();
+              })
+            }
+          />
+        )}
+      </dialog>
+    </div>
+  );
+}
+
+type EditableProfile = Pick<Profile, "diet" | "allergens" | "city" | "budget" | "address">;
+
+function ProfileForm({
+  user,
+  busy,
+  onSubmit,
+}: {
+  user: Profile;
+  busy: boolean;
+  onSubmit: (profile: EditableProfile) => void;
+}) {
+  const [diet, setDiet] = useState(user.diet);
+  const [allergens, setAllergens] = useState(user.allergens);
+  const [other, setOther] = useState("");
+
+  const toggle = (allergen: string) =>
+    setAllergens((list) => (list.includes(allergen) ? list.filter((a) => a !== allergen) : [...list, allergen]));
+
+  function submit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    onSubmit({
+      diet,
+      allergens: [...allergens, ...other.split(",")].map((a) => a.trim()).filter(Boolean),
+      city: String(form.get("city")),
+      budget: Number(form.get("budget")),
+      address: String(form.get("address")),
+    });
+  }
+
+  return (
+    <form onSubmit={submit} className="space-y-4">
+      <fieldset>
+        <legend className="mb-1.5 text-sm font-semibold text-stone-700">Diet</legend>
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          {DIETS.map((value) => {
+            const active = diet === value;
+            const styles =
+              value === "veg" || value === "jain"
+                ? active
+                  ? "bg-safe text-white border-safe shadow-xs"
+                  : "bg-safe-bg text-safe-800 border-safe/30 hover:bg-safe/10"
+                : value === "eggetarian"
+                  ? active
+                    ? "bg-[#F59E0B] text-white border-[#F59E0B] shadow-xs"
+                    : "bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100"
+                  : active
+                    ? "bg-[#F43F5E] text-white border-[#F43F5E] shadow-xs"
+                    : "bg-[#FEF2F2] text-[#9C1C1C] border-[#FECACA]/60 hover:bg-[#FEF2F2]";
+            return (
+              <label
+                key={value}
+                className={clsx(
+                  "cursor-pointer rounded-xl border px-2 py-2 text-center text-sm font-semibold transition-all duration-150 active:scale-95",
+                  styles,
+                )}
+              >
+                <input
+                  type="radio"
+                  name="diet"
+                  value={value}
+                  checked={diet === value}
+                  onChange={() => setDiet(value)}
+                  className="sr-only"
+                />
+                {DIET_LABELS[value]}
+              </label>
+            );
+          })}
+        </div>
+      </fieldset>
+
+      <fieldset>
+        <legend className="mb-1.5 text-sm text-muted">Allergens</legend>
+        <div className="flex flex-wrap gap-2">
+          {[...new Set([...COMMON_ALLERGENS, ...user.allergens])].map((allergen) => (
+            <button
+              key={allergen}
+              type="button"
+              aria-pressed={allergens.includes(allergen)}
+              onClick={() => toggle(allergen)}
+              className={clsx(
+                "rounded-full border px-3 py-1 text-sm font-semibold transition-all duration-150 active:scale-95",
+                allergens.includes(allergen)
+                  ? "border-[#FBCCD1]/50 bg-[#FDF2F2] text-[#9C2B2B]"
+                  : "border-[#EBE7E0] bg-white text-stone-600 hover:bg-surface",
+              )}
+            >
+              {allergen}
+            </button>
+          ))}
+        </div>
+        <input
+          value={other}
+          onChange={(event) => setOther(event.target.value)}
+          aria-label="Other allergens"
+          placeholder="Others, separated by commas"
+          className="field mt-2"
+        />
+      </fieldset>
+
+      <div className="grid gap-4 sm:grid-cols-2">
+        <label className="text-sm text-muted">
+          City
+          <select name="city" defaultValue={user.city} className="field mt-1.5">
+            {[...new Set([...CITIES, user.city])].map((city) => (
+              <option key={city}>{city}</option>
+            ))}
+          </select>
+        </label>
+        <label className="text-sm text-muted">
+          Budget (₹)
+          <input name="budget" type="number" min={1} max={1_000_000} step={1} required defaultValue={user.budget} className="field mt-1.5" />
+        </label>
+      </div>
+
+      <label className="block text-sm text-muted">
+        Delivery address
+        <input name="address" required maxLength={300} defaultValue={user.address} className="field mt-1.5" />
+      </label>
+
+      <button disabled={busy} className="btn-primary w-full">
+        {busy ? "Saving..." : "Save profile"}
+      </button>
+    </form>
+  );
+}
+
+function AccountForm({
+  mode,
+  busy,
+  onSubmit,
+}: {
+  mode: "signup" | "login";
+  busy: boolean;
+  onSubmit: (body: Record<string, FormDataEntryValue>) => void;
+}) {
+  const isSignup = mode === "signup";
+  return (
+    <form
+      onSubmit={(event) => {
+        event.preventDefault();
+        onSubmit(Object.fromEntries(new FormData(event.currentTarget)));
+      }}
+      className="space-y-4"
+    >
+      {isSignup && (
+        <label className="block text-sm text-muted">
+          Name
+          <input name="name" required maxLength={100} autoComplete="name" className="field mt-1.5" />
+        </label>
+      )}
+      <label className="block text-sm text-muted">
+        Email
+        <input name="email" type="email" required autoComplete="email" className="field mt-1.5" />
+      </label>
+      <label className="block text-sm text-muted">
+        {isSignup ? "Password (at least 8 characters)" : "Password"}
+        <input
+          name="password"
+          type="password"
+          required
+          minLength={isSignup ? 8 : undefined}
+          autoComplete={isSignup ? "new-password" : "current-password"}
+          className="field mt-1.5"
+        />
+      </label>
+      <button disabled={busy} className="btn-primary w-full">
+        {isSignup ? "Create account" : "Log in"}
+      </button>
+    </form>
+  );
 }
