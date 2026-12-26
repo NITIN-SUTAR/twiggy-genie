@@ -62,28 +62,31 @@ export const COMMERCE_TOOLS = {
   search_restaurants: defineTool({
     description:
       "Search restaurants, best match first. Uses the user's own city unless one is given. Each result has up to 5 sample dishes that already fit the user's diet and allergens; dishesHiddenForSafety counts matches that do not. Restaurants with isOpen false cannot take orders.",
-    inputSchema: z.object({
-      query: z
-        .string()
-        .optional()
-        .describe("Words to find in a restaurant name, its description or a dish name, e.g. 'biryani'"),
-      city: z.string().optional().describe("City name, e.g. 'Mumbai'"),
-      cuisine: z
-        .string()
-        .optional()
-        .describe("South Indian, North Indian, Chinese, Street Food, Healthy, Seafood, Biryani or Desserts"),
-      vegOnly: z.boolean().optional().describe("Only consider vegetarian dishes"),
-      spiceLevel: z
-        .enum(["mild", "medium", "spicy"])
-        .optional()
-        .describe("Filter dishes by spice level: 'mild', 'medium', or 'spicy'"),
-      maxPrice: z.number().positive().optional().describe("Highest price of a single dish in rupees"),
-      minRating: z.number().min(0).max(5).optional().describe("Lowest restaurant rating, 0 to 5"),
-      maxEta: z.number().positive().optional().describe("Longest delivery time in minutes"),
+    inputSchema: z
+        .object({
+          query: z
+            .string()
+            .optional()
+            .describe("Words to find in a restaurant name, its description or a dish name, e.g. 'biryani'"),
+          city: z.string().optional().describe("City name, e.g. 'Mumbai'"),
+          cuisine: z
+            .string()
+            .optional()
+            .describe("South Indian, North Indian, Chinese, Street Food, Healthy, Seafood, Biryani or Desserts"),
+          vegOnly: z.boolean().optional().describe("Only consider vegetarian dishes"),
+          spiceLevel: z
+            .enum(["mild", "medium", "spicy"])
+            .optional()
+            .describe("Filter dishes by spice level: 'mild', 'medium', or 'spicy'"),
+          maxPrice: z.number().positive().optional().describe("Highest price of a single dish in rupees"),
+          minRating: z.number().min(0).max(5).optional().describe("Lowest restaurant rating, 0 to 5"),
+          maxEta: z.number().positive().optional().describe("Longest delivery time in minutes"),
+        })
+        .passthrough()
+        .describe("Search filters; all optional and safe to omit (call with {})"),
+      annotations: { readOnlyHint: true },
+      run: async (userId, params) => (await searchRestaurants(userId, params ?? {})).results,
     }),
-    annotations: { readOnlyHint: true },
-    run: async (userId, params) => (await searchRestaurants(userId, params)).results,
-  }),
 
   get_menu: defineTool({
     description:

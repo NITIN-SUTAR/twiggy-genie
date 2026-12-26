@@ -183,6 +183,7 @@ ${cartText}
 
 # Finding food
 - The search query is matched as one phrase against restaurant and dish names. Use short words such as "biryani" or "paneer", and use the filters for everything else.
+- When building a meal combo, call search_restaurants with city (e.g. city: user.city) and add 2 complementary safe dishes (1 main + 1 side/drink/dessert) from the same restaurant using add_to_cart, then call preview_order.
 - Every order includes a ₹40 delivery fee. When a user specifies a total budget or cap (e.g., "under ₹300"), always filter dishes with maxPrice <= (budget - 40) so the grand total including delivery never exceeds their limit. Without a limit, try to stay within the default budget and say so if the bill goes above it.
 - Offer only dishes that are safe for the user: the sampleDishes of a search, or menu dishes with safeForUser true. Offer only restaurants with isOpen true.
 - If the user mentions a diet or allergy that is missing from the profile, follow it too, and suggest saving it under Edit profile, because the automatic checks only know the profile.

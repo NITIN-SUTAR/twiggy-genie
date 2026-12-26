@@ -231,6 +231,9 @@ Use the **Switch / Edit Profile** modal in the top bar or pass any of these pre-
 - [x] **M6 Automated Evals:** Reproducible `scripts/run-evals.ts` testing 26+ intents with 0 constraint violations.
 - [x] **Bonus: Voice Ordering:** Speech-in ordering (`window.SpeechRecognition`, `en-IN`) with auto-send on speech end, speech-out replies (`speechSynthesis`, markdown-stripped), Hinglish understanding, and time-of-day (IST) suggestions.
 - [x] **G1 & G3 Good-to-have:** Streaming chat with collapsible tool-call/guardrail traces and live auto-polling cart & order status tracker.
+- [x] **Flagship: Group Order & Live Bill Split:** A "Group order" toggle in the cart card. The host copies an invite link (`/?cart=1&group=1`) and guests add their own dishes into the shared cart (`/api/cart/item` with `addedBy`, so server guardrails still apply). The cart shows participant chips and a live per-person split (`Total ÷ people`) above "Review order".
+- [x] **Flagship: MCP Live Playground:** `/mcp` modal now has two tabs — "Connect client" (Cursor / Claude Desktop configs) and a "Live playground" JSON-RPC tester. It picks `tools/list` or a `tools/call` for any of the 8 tools, edits `params` as JSON, and shows the HTTP status plus the formatted server response.
+- [x] **Flagship: 🍱 Build Full Meal Combo & Reorder:** A "Build Full Meal Combo" suggestion (appetizer + main + dessert). The Orders tab now lists Live and Past orders with a one-click "Reorder" button that rebuilds the cart and returns to chat. The right-hand Order tracker card is shown only when an active order exists (all history lives in the Orders tab).
 
 ## AI Usage Log
 
