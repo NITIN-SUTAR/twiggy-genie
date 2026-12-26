@@ -1,6 +1,19 @@
 import type { Metadata, Viewport } from "next";
-import { Instrument_Serif, JetBrains_Mono, Plus_Jakarta_Sans } from "next/font/google";
+import { Fraunces, Instrument_Serif, JetBrains_Mono, Outfit, Plus_Jakarta_Sans } from "next/font/google";
 import "./globals.css";
+
+const outfit = Outfit({
+  variable: "--font-brand-sans",
+  subsets: ["latin"],
+  weight: ["700", "800", "900"],
+});
+
+const fraunces = Fraunces({
+  variable: "--font-brand-serif",
+  subsets: ["latin"],
+  weight: ["700", "800"],
+  style: ["italic"],
+});
 
 const plusJakartaSans = Plus_Jakarta_Sans({
   variable: "--font-sans",
@@ -29,7 +42,7 @@ export const viewport: Viewport = { themeColor: "#FAF8F5" };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
-    <html lang="en" className={`${plusJakartaSans.variable} ${instrumentSerif.variable} ${jetBrainsMono.variable} antialiased`}>
+    <html lang="en" className={`${outfit.variable} ${fraunces.variable} ${plusJakartaSans.variable} ${instrumentSerif.variable} ${jetBrainsMono.variable} antialiased`}>
       <body>{children}</body>
     </html>
   );

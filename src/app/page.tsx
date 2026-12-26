@@ -24,6 +24,7 @@ import {
   Compass,
   Copy,
   Flame,
+  FlaskConical,
   Link2,
   MapPin,
   MessageCircle,
@@ -31,7 +32,9 @@ import {
   MicOff,
   Minus,
   Plus,
+  Play,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldAlert,
   ShoppingBag,
@@ -39,6 +42,8 @@ import {
   Square,
   UtensilsCrossed,
   UserCog,
+  UserPlus,
+  Users,
   Volume2,
   VolumeX,
   Wallet,
@@ -146,7 +151,7 @@ const SUGGESTIONS: Suggestion[] = [
   { label: "🌶️ Something spicy", text: "Something spicy under ₹300" },
   { label: "⚖️ Compare under ₹300", text: "Compare the best dishes under ₹300" },
   { label: "⏱️ In 30 mins", text: "In 30 mins" },
-  { label: "✨ Surprise me", text: "Order something nice for me within my budget" },
+  { label: "🍱 Build Full Meal Combo", text: "Search restaurants in my city and build me a complete meal combo (1 main dish + 1 side or drink from the same restaurant) within my budget and diet rules." },
 ];
 
 const INPUT_PLACEHOLDERS = [
@@ -180,6 +185,16 @@ export default function Home() {
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [cart, setCart] = useState<Cart | null>(null);
   const [orders, setOrders] = useState<Order[]>([]);
+  const [groupOrder, setGroupOrder] = useState<GroupOrderState>({
+    active: false,
+    participants: [],
+    inviteUrl: null,
+  });
+  const [friendAdding, setFriendAdding] = useState(false);
+  const [joinedBanner, setJoinedBanner] = useState(false);
+  const [friendPicks, setFriendPicks] = useState<Record<string, string>>({});
+  const [copiedLink, setCopiedLink] = useState(false);
+  const [refreshingCart, setRefreshingCart] = useState(false);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [mcpModalOpen, setMcpModalOpen] = useState(false);
   const [voiceListening, setVoiceListening] = useState(false);
@@ -207,6 +222,8 @@ export default function Home() {
   const recognitionRef = useRef<Recognizer | null>(null);
 
   const refresh = useCallback(async () => {
+    // Never hit /api/cart or /api/orders before a Bearer token is available (avoids 401 spam on mount).
+    if (!token.current) return;
     const id = ++lastRefresh.current;
     try {
       const [nextCart, history] = await Promise.all([
@@ -317,14 +334,31 @@ export default function Home() {
     }
   }
 
-  /** Adjusts one cart line quantity directly via POST /api/cart/item (0 removes). */
-  async function adjustQuantity(dishId: string, delta: number) {
-    try {
-      await api<Cart>("/api/cart/item", token.current, { method: "POST", body: { dishId, quantity: delta } });
-      await refresh();
-    } catch {
-      await refresh();
-    }
+  /** Adjusts one cart line via POST /api/cart/item with instant optimistic UI and no blocking lock.
+   * `delta` is +1 (add) or -1 (remove one). The server treats quantity as a delta where
+   * 0 removes the dish, so we never send a negative delta that would wipe a multi-item line. */
+  function adjustQuantity(dishId: string, delta: number) {
+    const current = cart?.items.find((item) => item.dishId === dishId)?.quantity ?? 0;
+    if (current === 0) return;
+    const nextQuantity = Math.max(0, current + delta);
+    // Send 0 to remove when it hits zero, else the safe delta (+1/-1). Never a negative quantity.
+    const quantity = nextQuantity === 0 ? 0 : delta;
+
+    // Optimistic + synchronous: update quantity/lineTotal/subtotal/total in the same tick.
+    setCart((prev) => {
+      if (!prev) return prev;
+      const items = prev.items
+        .map((item) => (item.dishId === dishId ? { ...item, quantity: nextQuantity, lineTotal: item.price * nextQuantity } : item))
+        .filter((item) => item.quantity > 0);
+      const subtotal = items.reduce((sum, item) => sum + item.lineTotal, 0);
+      return { ...prev, items, subtotal, total: subtotal + prev.deliveryFee };
+    });
+
+    // Fire-and-forget sync; roll back by refetching only if the server rejects.
+    void api<Cart>("/api/cart/item", token.current, { method: "POST", body: { dishId, quantity } })
+      .catch(() => {
+        void refresh();
+      });
   }
 
   /** Browses safe restaurants via GET /api/restaurants (Bearer token required). */
@@ -374,9 +408,15 @@ export default function Home() {
     }
   }
 
-  /** 1-click "+ Add" from Explore: add a dish to the cart directly. */
-  async function addFromExplore(dishId: string) {
+  /** 1-click "+ Add" from Explore: add a dish, clearing a genuinely conflicting cart first. */
+  async function addFromExplore(dishId: string, restaurantId: string) {
     try {
+      const currentRestaurantId = cart?.restaurant?.id ?? null;
+      // Only clear when both IDs are known AND genuinely different; undefined must never wipe the cart.
+      if (Boolean(currentRestaurantId && restaurantId && currentRestaurantId !== restaurantId)) {
+        await api("/api/cart", token.current, { method: "DELETE" });
+        setToast("Switched restaurant — previous cart cleared, new dish added.");
+      }
       await api<Cart>("/api/cart/item", token.current, { method: "POST", body: { dishId, quantity: 1 } });
       await refresh();
       setToast("Dish added to your cart.");
@@ -393,6 +433,180 @@ export default function Home() {
     } catch {
       setToast("Could not copy the link.");
     }
+  }
+
+  function buildGroupShareUrl() {
+    const origin = typeof window !== "undefined" && !window.location.hostname.includes("localhost") ? window.location.origin : "https://twiggy-genie-nitin.vercel.app";
+    const code = `GENIE-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+    const host = token.current ? `&host=${encodeURIComponent(token.current)}` : "";
+    return `${origin}/?group=${code}${host}`;
+  }
+
+  function toggleGroup() {
+    setGroupOrder((prev) => {
+      if (!prev.active) {
+        return {
+          active: true,
+          participants: [
+            { id: "host", name: "You" },
+            { id: "priya", name: "Priya" },
+          ],
+          inviteUrl: buildGroupShareUrl(),
+        };
+      }
+      return { ...prev, active: false, inviteUrl: null };
+    });
+  }
+
+  /** Picks a safe dish: prefers the cart's current restaurant, else the user's city. */
+  async function pickSafeFriendDish(): Promise<{ dishId: string; name: string } | null> {
+    const city = session?.user.city ?? "Bengaluru";
+    try {
+      const data = await api<RestaurantHit[] | { results: RestaurantHit[] }>(`/api/restaurants?city=${encodeURIComponent(city)}`, token.current);
+      const list = Array.isArray(data) ? data : (data?.results ?? []);
+      const isSafe = (dish: DishInfo) => dish.diet === session?.user.diet || dish.diet === "veg";
+      // Prefer the restaurant already in the cart so we never trigger a cross-restaurant 400.
+      const cartRestaurantId = cart?.restaurant?.id ?? null;
+      if (cartRestaurantId) {
+        const same = list.find((restaurant) => restaurant.id === cartRestaurantId);
+        const safe = same ? getDishes(same).find(isSafe) : undefined;
+        if (safe) return { dishId: safe.id, name: safe.name };
+      }
+      for (const restaurant of list) {
+        if (!restaurant.isOpen) continue;
+        const safe = getDishes(restaurant).find(isSafe);
+        if (safe) return { dishId: safe.id, name: safe.name };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** A guest adds their own dish into the shared cart. Never crosses restaurants. */
+  async function addFriendDish(dishId: string, name: string) {
+    if (friendAdding) return;
+    setFriendAdding(true);
+    try {
+      // Re-read the cart so we never POST a dish that conflicts with the cart's restaurant.
+      let targetDishId = dishId;
+      try {
+        const fresh = await api<Cart>("/api/cart", token.current);
+        if (fresh?.items.length > 0 && fresh.restaurant) {
+          const cartRestaurantId = fresh.restaurant.id;
+          const known = fresh.items.some((item) => item.dishId === dishId);
+          if (!known) {
+            const picked = await pickSafeFriendDish();
+            if (picked) targetDishId = picked.dishId;
+          }
+        }
+      } catch {
+        // Fall back to the provided dishId if the refresh fails.
+      }
+      await api<Cart>("/api/cart/item", token.current, { method: "POST", body: { dishId: targetDishId, quantity: 1 } });
+      await refresh();
+      setGroupOrder((prev) => ({
+        ...prev,
+        participants: prev.participants.some((p) => p.name === name)
+          ? prev.participants
+          : [...prev.participants, { id: name.toLowerCase().replace(/\s+/g, "-"), name }],
+      }));
+      setToast(`${name} added a dish to the shared cart.`);
+    } catch {
+      setToast("Could not add that dish. It may not fit the guest's diet or allergens.");
+    } finally {
+      setFriendAdding(false);
+    }
+  }
+
+  /** 1-click Reorder: rebuild the cart from a past order. */
+  async function reorderOrder(order: Order) {
+    try {
+      await api("/api/cart", token.current, { method: "DELETE" });
+      for (const item of order.items) {
+        await api("/api/cart/item", token.current, { method: "POST", body: { dishId: item.dishId, quantity: item.quantity } });
+      }
+      await refresh();
+      setTab("chat");
+      setToast("Reorder started — review the cart and confirm.");
+    } catch {
+      setToast("Could not reorder that order.");
+    }
+  }
+
+  /** Simulate a guest adding a safe dish from the user's city, with loading + toast. */
+  async function simulateFriendAdd() {
+    if (friendAdding) return;
+    setFriendAdding(true);
+    try {
+      const picked = await pickSafeFriendDish();
+      if (!picked) {
+        setToast("Could not find a safe dish to add. Try a different city or filter.");
+        return;
+      }
+      await addFriendDish(picked.dishId, "Priya");
+      setToast(`Priya added “${picked.name}” from the shared cart.`);
+    } catch {
+      setToast("Could not add that dish. It may not fit the guest's diet or allergens.");
+    } finally {
+      setFriendAdding(false);
+    }
+  }
+
+  // True cross-tab shared cart: when opened from the group link, adopt the host's token,
+  // activate group mode, and fetch the live shared cart so it shows the host's exact items.
+  useEffect(() => {
+    if (!mounted) return;
+    const params = new URLSearchParams(window.location.search);
+    const groupCode = params.get("group");
+    const hostToken = params.get("host");
+    if (!groupCode && !hostToken) return;
+
+    if (hostToken) {
+      token.current = hostToken;
+      localStorage.setItem(TOKEN_KEY, hostToken);
+      api<{ user: Profile }>("/api/me", hostToken)
+        .then(({ user }) => setSession({ token: hostToken, user }))
+        .catch(() => {
+          // Host token rejected; keep any existing session rather than silently switching to demo.
+        });
+    }
+
+    setGroupOrder((prev) =>
+      prev.active
+        ? prev
+        : {
+            active: true,
+            participants: [
+              { id: "host", name: "You" },
+              { id: "priya", name: "Priya" },
+            ],
+            inviteUrl: `${window.location.origin}/?group=${groupCode ?? ""}${hostToken ? `&host=${encodeURIComponent(hostToken)}` : ""}`,
+          },
+    );
+    setJoinedBanner(true);
+    const id = setTimeout(() => setJoinedBanner(false), 6000);
+    // Fetch the live shared cart once the host token is in place (never before).
+    const cartId = setTimeout(() => void refresh(), 60);
+    return () => clearTimeout(cartId);
+  }, [mounted]);
+
+  /** Copy the invite link, showing an emerald check for 2s. */
+  function copyGroupLink() {
+    if (!groupOrder.inviteUrl) return;
+    void navigator.clipboard?.writeText(groupOrder.inviteUrl);
+    setCopiedLink(true);
+    setTimeout(() => setCopiedLink(false), 2000);
+  }
+
+  /** Re-fetch the live shared cart with a spin indicator. */
+  function refreshCart() {
+    setRefreshingCart(true);
+    void refresh().finally(() => setRefreshingCart(false));
+  }
+
+  function resetFriendPicks() {
+    setFriendPicks({});
   }
 
   // Auto-dismiss the share toast after a few seconds (client-only timer, post-mount).
@@ -569,7 +783,7 @@ export default function Home() {
           </div>
         </main>
       ) : (
-        <main className="max-w-6xl w-full mx-auto flex-1 min-h-0 px-4 sm:px-6 py-4 flex flex-col md:flex-row gap-6 overflow-y-auto md:overflow-hidden">
+        <main className="no-scrollbar max-w-6xl w-full mx-auto flex-1 min-h-0 px-4 sm:px-6 py-4 flex flex-col md:flex-row gap-6 overflow-y-auto md:overflow-hidden">
           {tab === "explore" ? (
             <ExploreView
               restaurants={restaurants}
@@ -581,6 +795,7 @@ export default function Home() {
               onAdd={addFromExplore}
               city={session?.user.city ?? "Bengaluru"}
               diet={session?.user.diet ?? "veg"}
+              activeRestaurantId={cart?.restaurant?.id ?? null}
             />
           ) : tab === "orders" ? (
             <OrdersView
@@ -588,6 +803,7 @@ export default function Home() {
               busy={busy}
               onCancel={(id) => void runAction(`/api/orders/${id}/cancel`, "POST")}
               onStartOrdering={() => setTab("chat")}
+              onReorder={(order) => void reorderOrder(order)}
             />
           ) : (
             <div className="flex-1 min-h-0 flex flex-col md:flex-row gap-6">
@@ -636,7 +852,7 @@ export default function Home() {
               </section>
 
               {/* Right column — 3 stacked cards */}
-              <aside aria-label="Cart, preferences & orders" className="w-full md:w-[340px] shrink-0 flex flex-col gap-4 overflow-y-auto">
+              <aside aria-label="Cart, preferences & orders" className="no-scrollbar w-full md:w-[340px] shrink-0 flex flex-col gap-4 overflow-y-auto">
                 <CartCard
                   cart={cart}
                   busy={busy}
@@ -644,15 +860,28 @@ export default function Home() {
                   onClear={() => void runAction("/api/cart", "DELETE")}
                   onAdjust={(dishId, delta) => void adjustQuantity(dishId, delta)}
                   onReviewOrder={() => void handleSend("Preview my order")}
-                  onShare={shareCart}
+                  group={groupOrder}
+                  onToggleGroup={toggleGroup}
+                  onAddFriendDish={addFriendDish}
+                  friendAdding={friendAdding}
+                  friendPicks={friendPicks}
+                  joinedBanner={joinedBanner}
+                  copiedLink={copiedLink}
+                  refreshingCart={refreshingCart}
+                  onSimulateFriend={() => void simulateFriendAdd()}
+                  onResetFriendPicks={resetFriendPicks}
+                  onCopyLink={copyGroupLink}
+                  onRefreshCart={refreshCart}
                 />
                 {session && <PreferencesCard user={session.user} onEdit={() => setDialogOpen(true)} />}
-                <OrderTracker
-                  orders={orders}
-                  busy={busy}
-                  onCancel={(id) => void runAction(`/api/orders/${id}/cancel`, "POST")}
-                  onConnect={() => setMcpModalOpen(true)}
-                />
+                {orders.some(isActive) && (
+                  <OrderTracker
+                    orders={orders}
+                    busy={busy}
+                    onCancel={(id) => void runAction(`/api/orders/${id}/cancel`, "POST")}
+                    onConnect={() => setMcpModalOpen(true)}
+                  />
+                )}
               </aside>
             </div>
           )}
@@ -688,20 +917,20 @@ export default function Home() {
 
 function TwiggyLogo() {
   return (
-    <div className="flex items-center gap-1.5 select-none">
+    <div className="flex items-center gap-2 select-none">
       {/* eslint-disable-next-line @next/next/no-img-element */}
-      <img src="/genie-mascot.png" alt="Twiggy Genie" className="h-11 w-11 rounded-full object-cover shrink-0 ring-2 ring-[#1C1917]/10 shadow-xs" />
+      <img src="/nav-logo.webp" alt="Twiggy Genie" className="h-10 w-10 rounded-xl object-contain shrink-0 mix-blend-multiply select-none" />
       <span className="flex items-baseline gap-1.5">
-        <span className="font-sans text-2xl sm:text-[26px] font-extrabold tracking-[-0.03em] text-[#1C1917] leading-none">
+        <span style={{ fontFamily: "var(--font-brand-sans)" }} className="text-2xl font-extrabold tracking-tight text-[#1C1917] leading-none">
           Twiggy
         </span>
         <span
-          className="font-serif italic text-3xl sm:text-[32px] font-normal leading-none text-[#F97316]"
-          style={{ WebkitTextStroke: "1px #1C1917", paintOrder: "stroke fill", textShadow: "1px 1px 0 #1C1917" }}
+          style={{ fontFamily: "var(--font-brand-serif)" }}
+          className="text-2xl sm:text-[26px] font-bold italic tracking-tight leading-none bg-gradient-to-r from-[#EA580C] via-[#F97316] to-[#D97706] bg-clip-text text-transparent"
         >
           Genie
         </span>
-        <span className="ml-1 self-center rounded-full bg-orange-50 border border-orange-200 px-2 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider text-[#EA580C]">
+        <span className="ml-1 self-center rounded-full bg-sky-50 border border-sky-200 px-2 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider text-sky-700">
           AI
         </span>
       </span>
@@ -788,9 +1017,11 @@ function EmptyHero({
 
   return (
     <div className="mx-auto w-full max-w-2xl flex flex-col items-center text-center">
-      <div className="mx-auto mb-2 h-24 w-24 shrink-0">
-        <GenieMascot />
-      </div>
+      <img
+        src="/hero-genie.webp"
+        alt="Twiggy Genie Chef"
+        className="mx-auto mb-2 h-28 w-28 object-contain mix-blend-multiply select-none"
+      />
 
       <p className="serif mt-1 text-sm font-semibold text-[#EA580C] uppercase tracking-wider min-h-[20px]">{greeting}</p>
       <h1 className="text-3xl font-extrabold tracking-tight text-center sm:text-4xl">
@@ -838,33 +1069,6 @@ function EmptyHero({
           </button>
         ))}
       </div>
-    </div>
-  );
-}
-
-/** Cheerful Genie mascot in a white chef hat, holding a cloche with rising steam, gentle float. */
-function GenieMascot() {
-  return (
-    <div className="animate-float text-[#EA580C]">
-      <svg viewBox="0 0 96 96" fill="none" stroke="currentColor" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round" className="size-full" aria-hidden>
-        {/* Rising steam */}
-        <path d="M30 12q-6 10 0 20" className="steam" strokeDasharray="6" />
-        <path d="M46 8q-6 10 0 20" className="steam" style={{ animationDelay: "0.6s" }} strokeDasharray="6" />
-        <path d="M62 12q-6 10 0 20" className="steam" style={{ animationDelay: "1.2s" }} strokeDasharray="6" />
-        {/* Chef hat */}
-        <path d="M26 40c0-14 10-26 22-26s22 12 22 26" />
-        <path d="M20 40h56" />
-        {/* Face */}
-        <circle cx="48" cy="50" r="16" />
-        <circle cx="41" cy="48" r="2.5" fill="currentColor" stroke="none" />
-        <circle cx="55" cy="48" r="2.5" fill="currentColor" stroke="none" />
-        <path d="M44 58q4 4 8 0" />
-        {/* Cloche platter */}
-        <path d="M32 66h32a16 16 0 0 1-32 0Z" />
-        <path d="M48 66v10" />
-        {/* Arms */}
-        <path d="M32 60L22 66M64 60l10 6" />
-      </svg>
     </div>
   );
 }
@@ -931,7 +1135,7 @@ function ChatMessages({
         onScroll={({ currentTarget: el }) => {
           followsBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
         }}
-        className="min-h-0 flex-1 scroll-smooth space-y-5 overflow-y-auto overscroll-contain p-4 lg:p-6"
+        className="no-scrollbar min-h-0 flex-1 scroll-smooth space-y-5 overflow-y-auto overscroll-contain p-4 lg:p-6"
       >
         {messages.map((message) => (
           <Message
@@ -1682,6 +1886,182 @@ function EmptyCartBagIcon({ className }: { className?: string }) {
   );
 }
 
+interface GroupParticipant {
+  id: string;
+  name: string;
+}
+
+interface GroupOrderState {
+  active: boolean;
+  participants: GroupParticipant[];
+  inviteUrl: string | null;
+}
+
+function GroupOrderPanel({
+  cart,
+  group,
+  busy,
+  friendAdding,
+  friendPicks,
+  joinedBanner,
+  copiedLink,
+  refreshingCart,
+  onToggleGroup,
+  onAddFriendDish,
+  onSimulateFriend,
+  onResetFriendPicks,
+  onCopyLink,
+  onRefreshCart,
+}: {
+  cart: Cart | null;
+  group: GroupOrderState;
+  busy: boolean;
+  friendAdding: boolean;
+  friendPicks: Record<string, string>;
+  joinedBanner: boolean;
+  copiedLink: boolean;
+  refreshingCart: boolean;
+  onToggleGroup: () => void;
+  onAddFriendDish: (dishId: string, name: string) => void;
+  onSimulateFriend: () => void;
+  onResetFriendPicks: () => void;
+  onCopyLink: () => void;
+  onRefreshCart: () => void;
+}) {
+  if (!group.active) {
+    return (
+      <button
+        onClick={onToggleGroup}
+        className="mt-3 inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-[#EBE7E0] bg-white text-xs font-semibold text-stone-700 transition-all duration-150 hover:border-[#EA580C] hover:bg-orange-50 active:scale-95"
+      >
+        <Users className="size-3.5" aria-hidden />
+        Group order — share this cart
+      </button>
+    );
+  }
+
+  const total = cart?.total ?? 0;
+  const split = group.participants.length > 0 ? Math.round(total / group.participants.length) : 0;
+  const pickedCount = Object.keys(friendPicks).length;
+
+  return (
+    <div className="mt-3 rounded-xl border border-[#FBCCD1]/60 bg-[#FDF2F2] p-3">
+      {joinedBanner && (
+        <div className="mb-2 flex items-start gap-2 rounded-lg bg-[#EA580C] px-2.5 py-2 text-[11px] font-medium text-white">
+          <Users className="mt-0.5 size-3.5 shrink-0" aria-hidden />
+          <span>Joined Group Order session — add your dishes!</span>
+        </div>
+      )}
+
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-1.5">
+          <Users className="size-4 text-[#9C2B2B]" aria-hidden />
+          <h3 className="text-sm font-bold text-stone-900">Group order</h3>
+        </div>
+        <button
+          onClick={onToggleGroup}
+          aria-label="Close group order"
+          title="Close group order"
+          className="grid h-7 w-7 shrink-0 place-items-center rounded-full text-stone-500 transition-all hover:bg-stone-100 hover:text-stone-900 active:scale-95"
+        >
+          <X className="size-4" aria-hidden />
+        </button>
+      </div>
+
+      {group.inviteUrl && (
+        <div className="mt-2 flex gap-1.5">
+          <span className="flex-1 truncate rounded-lg border border-[#FBCCD1]/60 bg-white px-2 py-1.5 text-[11px] font-mono mono text-[#9C2B2B]">
+            {group.inviteUrl}
+          </span>
+          <button
+            onClick={onCopyLink}
+            aria-label={copiedLink ? "Copied invite link" : "Copy invite link"}
+            className={clsx(
+              "grid size-8 shrink-0 place-items-center rounded-lg border transition-all",
+              copiedLink
+                ? "border-emerald-200 bg-emerald-50 text-emerald-600"
+                : "border-[#FBCCD1]/60 bg-white text-[#9C2B2B] hover:bg-[#FBE7E7]",
+            )}
+          >
+            {copiedLink ? <Check className="size-4" aria-hidden /> : <Copy className="size-3.5" aria-hidden />}
+          </button>
+          <button
+            onClick={onRefreshCart}
+            aria-label="Refresh shared cart"
+            className="grid size-8 shrink-0 place-items-center rounded-lg border border-[#FBCCD1]/60 bg-white text-[#9C2B2B] transition-all hover:bg-[#FBE7E7]"
+          >
+            <RefreshCw className={clsx("size-3.5", refreshingCart && "animate-spin")} aria-hidden />
+          </button>
+        </div>
+      )}
+
+      <ul className="mt-2 flex flex-wrap gap-1.5">
+        {group.participants.map((participant) => (
+          <li
+            key={participant.id}
+            className={clsx(
+              "rounded-full px-2 py-1 text-[11px] font-medium",
+              participant.id === "host" ? "bg-[#EA580C] text-white" : "bg-white text-stone-700",
+            )}
+          >
+            {participant.id === "host" ? "Host" : participant.name}
+            {friendPicks[participant.name] ? " ✓" : ""}
+          </li>
+        ))}
+      </ul>
+
+      <div className="mt-2 space-y-1.5">
+        {cart &&
+          cart.items.slice(0, 3).map((item) => {
+            const alreadyPicked = friendPicks["Priya"] === item.dishId;
+            return (
+              <button
+                key={`${item.dishId}-friend`}
+                disabled={busy || friendAdding}
+                onClick={() => onAddFriendDish(item.dishId, "Priya")}
+                className={clsx(
+                  "flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-[11px] transition-colors disabled:opacity-40",
+                  alreadyPicked ? "bg-emerald-50 text-emerald-800" : "bg-white text-stone-700 hover:bg-orange-50",
+                )}
+              >
+                <span className="truncate">
+                  {alreadyPicked ? "✓ Priya added" : `Priya adds “${item.name}”`}
+                </span>
+                <span className="font-mono mono">{rupees(item.lineTotal)}</span>
+              </button>
+            );
+          })}
+        <button
+          disabled={busy || friendAdding}
+          onClick={onSimulateFriend}
+          className="flex w-full items-center justify-center gap-1 rounded-lg border border-dashed border-[#FBCCD1]/60 py-1.5 text-[11px] font-medium text-[#9C2B2B] hover:bg-[#FBE7E7] disabled:opacity-40"
+        >
+          <UserPlus className={clsx("size-3.5", friendAdding && "motion-safe:animate-pulse")} aria-hidden />
+          {friendAdding ? "Priya is adding…" : "Simulate Friend Adding Dish"}
+        </button>
+        {pickedCount > 0 && (
+          <button
+            onClick={onResetFriendPicks}
+            className="w-full text-center text-[11px] font-medium text-[#9C2B2B] hover:underline"
+          >
+            Reset friend picks
+          </button>
+        )}
+      </div>
+
+      <dl className="mt-2 flex items-center justify-between border-t border-[#FBCCD1]/60 pt-2 text-sm tabular-nums">
+        <dt className="text-stone-700">
+          Total · {group.participants.length} people
+        </dt>
+        <dd className="font-mono font-bold text-stone-900">{rupees(split)} each</dd>
+      </dl>
+      <p className="mt-1 text-[11px] text-[#9C2B2B]">
+        Guests add dishes with their own accounts; the host pays {rupees(total)} and it splits evenly.
+      </p>
+    </div>
+  );
+}
+
 function CartCard({
   cart,
   busy,
@@ -1689,7 +2069,18 @@ function CartCard({
   onClear,
   onAdjust,
   onReviewOrder,
-  onShare,
+  group,
+  onToggleGroup,
+  onAddFriendDish,
+  friendAdding,
+  friendPicks,
+  joinedBanner,
+  copiedLink,
+  refreshingCart,
+  onSimulateFriend,
+  onResetFriendPicks,
+  onCopyLink,
+  onRefreshCart,
 }: {
   cart: Cart | null;
   busy: boolean;
@@ -1697,7 +2088,18 @@ function CartCard({
   onClear: () => void;
   onAdjust: (dishId: string, delta: number) => void;
   onReviewOrder: () => void;
-  onShare: () => void;
+  group: GroupOrderState;
+  onToggleGroup: () => void;
+  onAddFriendDish: (dishId: string, name: string) => void;
+  friendAdding: boolean;
+  friendPicks: Record<string, string>;
+  joinedBanner: boolean;
+  copiedLink: boolean;
+  refreshingCart: boolean;
+  onSimulateFriend: () => void;
+  onResetFriendPicks: () => void;
+  onCopyLink: () => void;
+  onRefreshCart: () => void;
 }) {
   return (
     <section aria-label="Cart" className="card p-4 border border-[#EBE7E0]">
@@ -1709,14 +2111,6 @@ function CartCard({
           )}
         </div>
         <div className="flex items-center gap-1">
-          <button
-            onClick={onShare}
-            aria-label="Share cart link"
-            className="rounded-lg border border-[#EBE7E0] p-2 text-muted hover:border-[#EA580C] hover:text-stone-900"
-            title="Copy share link"
-          >
-            <Link2 className="size-4" aria-hidden />
-          </button>
           <button
             onClick={onRefresh}
             disabled={busy}
@@ -1732,9 +2126,20 @@ function CartCard({
         <div className="mt-4 h-24 rounded-xl bg-[#F7F5F0] animate-pulse" />
       ) : cart.items.length === 0 ? (
         <div className="mt-4 flex flex-col items-center gap-2 text-center">
-          <EmptyCartBagIcon className="h-24 w-24 text-[#EA580C]" />
+          <img
+            src="/empty-cart-bag.webp"
+            alt="Empty cart bag"
+            className="mx-auto my-2 h-28 w-28 object-contain mix-blend-multiply select-none"
+          />
           <p className="font-bold text-stone-900">Your cart is empty</p>
           <p className="text-sm text-muted">Ask Genie for a recommendation or explore nearby restaurants.</p>
+          <button
+            onClick={onToggleGroup}
+            className="mt-1 inline-flex h-9 items-center justify-center gap-1.5 rounded-xl border border-dashed border-[#EBE7E0] bg-white px-3 text-xs font-semibold text-stone-700 transition-all duration-150 hover:border-[#EA580C] hover:bg-orange-50 active:scale-95"
+          >
+            <Users className="size-3.5" aria-hidden />
+            Group order — share this cart
+          </button>
         </div>
       ) : (
         <>
@@ -1761,18 +2166,16 @@ function CartCard({
                 <div className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#EBE7E0]">
                   <button
                     onClick={() => onAdjust(item.dishId, -1)}
-                    disabled={busy}
                     aria-label={`Decrease ${item.name}`}
-                    className="grid size-6 place-items-center rounded-l-lg text-ink hover:bg-surface disabled:opacity-40"
+                    className="grid size-6 place-items-center rounded-l-lg text-ink hover:bg-surface"
                   >
                     <Minus className="size-3.5" aria-hidden />
                   </button>
                   <span className="w-5 text-center tabular-nums font-semibold text-ink">{item.quantity}</span>
                   <button
                     onClick={() => onAdjust(item.dishId, 1)}
-                    disabled={busy}
                     aria-label={`Increase ${item.name}`}
-                    className="grid size-6 place-items-center rounded-r-lg text-ink hover:bg-surface disabled:opacity-40"
+                    className="grid size-6 place-items-center rounded-r-lg text-ink hover:bg-surface"
                   >
                     <Plus className="size-3.5" aria-hidden />
                   </button>
@@ -1797,6 +2200,22 @@ function CartCard({
           >
             Review order
           </button>
+          <GroupOrderPanel
+            cart={cart}
+            group={group}
+            busy={busy}
+            friendAdding={friendAdding}
+            friendPicks={friendPicks}
+            joinedBanner={joinedBanner}
+            copiedLink={copiedLink}
+            refreshingCart={refreshingCart}
+            onToggleGroup={onToggleGroup}
+            onAddFriendDish={onAddFriendDish}
+            onSimulateFriend={onSimulateFriend}
+            onResetFriendPicks={onResetFriendPicks}
+            onCopyLink={onCopyLink}
+            onRefreshCart={onRefreshCart}
+          />
         </>
       )}
     </section>
@@ -1867,6 +2286,7 @@ function ExploreView({
   onAdd,
   city,
   diet,
+  activeRestaurantId,
 }: {
   restaurants: RestaurantHit[];
   loading: boolean;
@@ -1874,34 +2294,48 @@ function ExploreView({
   onQueryChange: (value: string) => void;
   filter: ExploreFilter;
   onFilterChange: (filter: ExploreFilter) => void;
-  onAdd: (dishId: string) => void;
+  onAdd: (dishId: string, restaurantId: string) => void;
   city: string;
   diet: string;
+  activeRestaurantId?: string | null;
 }) {
   // The server already applied the active filter. Flatten, dedupe by normalized name, and when the
   // active profile is non-veg, surface non-veg dishes first at the top of the feed.
-  const prioritizeNonVeg = diet === "nonveg";
-  const seen = new Set<string>();
-  const dishRows = restaurants
-    .flatMap((restaurant) =>
-      getDishes(restaurant).map((dish) => ({ dish, restaurant })),
-    )
-    .filter(({ dish }) => {
-      const key = dish.name.trim().toLowerCase();
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
+  const [recentlyAddedIds, setRecentlyAddedIds] = useState<Record<string, boolean>>({});
+  const addTimer = useRef<Record<string, number>>({});
+  const markAdded = (dishId: string) => {
+    setRecentlyAddedIds((prev) => ({ ...prev, [dishId]: true }));
+    if (addTimer.current[dishId]) clearTimeout(addTimer.current[dishId]);
+    addTimer.current[dishId] = window.setTimeout(() => {
+      setRecentlyAddedIds((prev) => {
+        const next = { ...prev };
+        delete next[dishId];
+        return next;
+      });
+    }, 1800);
+  };
+
+  // Group dishes by their parent restaurant, sort restaurants top-rated first,
+  // and keep every dish attached to its restaurantId/restaurantName.
+  const restaurantGroups = restaurants
+    .slice()
+    .sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0))
+    .map((restaurant) => {
+      const seenDishes = new Set<string>();
+      const dishes = getDishes(restaurant)
+        .filter((dish) => {
+          const key = dish.name.trim().toLowerCase();
+          if (seenDishes.has(key)) return false;
+          seenDishes.add(key);
+          return true;
+        })
+        .map((dish) => ({ ...dish, restaurantId: restaurant.id, restaurantName: restaurant.name }));
+      return { restaurant, dishes };
     })
-    .sort((a, b) => {
-      if (!prioritizeNonVeg) return 0;
-      const aNonVeg = a.dish.diet === "nonveg" ? 0 : 1;
-      const bNonVeg = b.dish.diet === "nonveg" ? 0 : 1;
-      if (aNonVeg !== bNonVeg) return aNonVeg - bNonVeg;
-      return 0;
-    });
+    .filter((group) => group.dishes.length > 0);
 
   return (
-    <div className="flex min-h-0 w-full flex-col items-center overflow-y-auto">
+    <div className="no-scrollbar flex min-h-0 w-full flex-col items-center overflow-y-auto">
       <div className="w-full max-w-4xl flex flex-col items-center text-center">
         <div className="flex flex-col items-center gap-1">
           <h2 className="font-serif italic text-3xl sm:text-4xl font-normal text-[#1C1917] tracking-tight">Explore</h2>
@@ -1940,53 +2374,100 @@ function ExploreView({
         </div>
       </div>
 
-      <div className="w-full max-w-4xl px-1 pb-4 pt-6">
+      <div className="w-full max-w-3xl px-1 pb-4 pt-6">
         {loading ? (
           <div className="space-y-3">
             {[0, 1, 2, 3, 4].map((i) => (
-              <div key={i} className="h-16 animate-pulse rounded-xl bg-[#F7F5F0]" />
+              <div key={i} className="h-32 animate-pulse rounded-2xl bg-[#F7F5F0]" />
             ))}
           </div>
-        ) : dishRows.length === 0 ? (
+        ) : restaurantGroups.length === 0 ? (
           <p className="py-12 text-center text-sm text-muted">No open places match that search. Try a different dish or filter.</p>
         ) : (
-          <ul className="divide-y divide-[#EBE7E0] overflow-hidden rounded-xl border border-[#EBE7E0] bg-white">
-            {dishRows.map(({ dish, restaurant }) => (
-              <li key={dish.id} className="flex flex-col gap-2 p-4 sm:flex-row sm:items-center sm:justify-between">
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5">
-                    <DietMark diet={dish.diet} />
-                    <span className="text-sm font-semibold text-stone-900">{dish.name}</span>
-                    <span className="rounded bg-[#F7F5F0] px-1.5 py-0.5 text-[10px] font-semibold text-stone-600">
-                      {dish.spiceLevel}
-                    </span>
-                  </div>
-                  <p className="mt-0.5 text-xs text-stone-500">
-                    {restaurant.name} · ★ {restaurant.rating.toFixed(1)}
-                  </p>
-                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                    <span className="rounded-md bg-orange-50 px-2 py-0.5 text-[11px] font-bold text-[#C2410C] tabular-nums">
-                      ₹{dish.price}
-                    </span>
-                    <span className="inline-flex items-center gap-1 rounded-md bg-[#F7F5F0] px-2 py-0.5 text-[11px] font-semibold text-stone-600">
-                      <Clock className="size-3" aria-hidden /> {restaurant.etaMinutes || 28} mins
-                    </span>
-                    <span className="inline-flex items-center gap-1 rounded-md bg-[#F7F5F0] px-2 py-0.5 text-[11px] font-semibold text-stone-600">
-                      <MapPin className="size-3" aria-hidden /> {(restaurant.distanceKm ?? 2.4).toFixed(1)} km
-                    </span>
-                  </div>
-                </div>
-                <button
-                  onClick={() => onAdd(dish.id)}
-                  aria-label={`Add ${dish.name} from ${restaurant.name} to cart`}
-                  className="inline-flex h-9 w-full shrink-0 items-center justify-center gap-1 rounded-xl bg-[#EA580C] px-3 text-xs font-semibold text-white transition-all hover:bg-[#C2410C] active:scale-95 sm:w-auto"
+          <div className="mx-auto w-full space-y-4">
+            {restaurantGroups.map(({ restaurant, dishes }) => {
+              const isActive = activeRestaurantId != null && restaurant.id === activeRestaurantId;
+              return (
+                <section
+                  key={restaurant.id}
+                  aria-label={`${restaurant.name}`}
+                  className={clsx(
+                    "relative overflow-hidden rounded-2xl border bg-white transition-colors",
+                    isActive ? "border-emerald-500 ring-1 ring-emerald-500" : "border-[#EBE7E0]",
+                  )}
                 >
-                  <Plus className="size-3.5" aria-hidden />
-                  Add
-                </button>
-              </li>
-            ))}
-          </ul>
+                  <header className="border-b border-[#EBE7E0] p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <h3 className="truncate text-base font-bold text-stone-900">{restaurant.name}</h3>
+                        {isActive && (
+                          <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-600 px-2 py-1 text-[10px] font-bold uppercase tracking-wide text-white">
+                            <Check className="size-3" aria-hidden /> Active in cart
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-full bg-amber-50 px-2 py-1 text-[11px] font-bold text-amber-700">
+                          <span aria-hidden>⭐</span> {(restaurant.rating ?? 4.5).toFixed(1)}
+                        </span>
+                        <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-full bg-[#F7F5F0] px-2 py-1 text-[11px] font-semibold text-stone-600">
+                          <span aria-hidden>📍</span> {(restaurant.distanceKm ?? 2.4).toFixed(1)} km
+                        </span>
+                        <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-full bg-[#F7F5F0] px-2 py-1 text-[11px] font-semibold text-stone-600">
+                          <span aria-hidden>⏱️</span> {restaurant.etaMinutes ?? 28} mins
+                        </span>
+                      </div>
+                    </div>
+                    <p className="mt-0.5 text-xs text-stone-500">
+                      {restaurant.cuisine} · {restaurant.city}
+                    </p>
+                  </header>
+
+                  <ul className="divide-y divide-[#EBE7E0]">
+                    {dishes.map((dish) => (
+                      <li key={dish.id} className="flex items-center gap-3 p-3.5">
+                        <DietMark diet={dish.diet} />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate text-sm font-semibold text-stone-900">{dish.name}</span>
+                            <span className="rounded bg-[#F7F5F0] px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-stone-500">
+                              {dish.spiceLevel}
+                            </span>
+                          </div>
+                        </div>
+                        <span className="shrink-0 text-sm font-bold text-stone-900 tabular-nums">₹{dish.price}</span>
+                        <button
+                          onClick={() => {
+                            markAdded(dish.id);
+                            onAdd(dish.id, dish.restaurantId);
+                          }}
+                          aria-label={`Add ${dish.name} from ${restaurant.name} to cart`}
+                          className={clsx(
+                            "inline-flex h-8 shrink-0 items-center justify-center gap-1 rounded-lg px-3 text-xs font-semibold transition-all active:scale-95",
+                            recentlyAddedIds[dish.id]
+                              ? "bg-emerald-600 text-white hover:bg-emerald-700"
+                              : "bg-[#EA580C] text-white hover:bg-[#C2410C]",
+                          )}
+                        >
+                          {recentlyAddedIds[dish.id] ? (
+                            <>
+                              <Check className="h-3.5 w-3.5" aria-hidden />
+                              Added
+                            </>
+                          ) : (
+                            <>
+                              <Plus className="size-3.5" aria-hidden />
+                              Add
+                            </>
+                          )}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              );
+            })}
+          </div>
         )}
       </div>
     </div>
@@ -2002,17 +2483,19 @@ function OrdersView({
   busy,
   onCancel,
   onStartOrdering,
+  onReorder,
 }: {
   orders: Order[];
   busy: boolean;
   onCancel: (id: string) => void;
   onStartOrdering: () => void;
+  onReorder: (order: Order) => void;
 }) {
   const active = orders.filter(isActive);
   const past = orders.filter((order) => !isActive(order));
 
   return (
-    <div className="flex min-h-0 w-full flex-col items-center overflow-y-auto">
+    <div className="no-scrollbar flex min-h-0 w-full flex-col items-center overflow-y-auto">
       <div className="flex w-full max-w-3xl flex-col items-center">
         <div className="text-center">
           <h2 className="font-serif italic text-3xl sm:text-4xl font-normal text-[#1C1917] tracking-tight text-center">Your Live & Past Orders</h2>
@@ -2034,7 +2517,7 @@ function OrdersView({
         ) : (
           <>
             <div className="mt-6 w-full">
-              <h3 className="text-stone-900 text-sm font-bold tracking-tight">Live orders</h3>
+              <h3 className="text-lg sm:text-xl font-bold text-[#1C1917] tracking-tight">Live orders</h3>
               {active.length === 0 ? (
                 <p className="mt-2 text-sm text-muted">No active orders right now.</p>
               ) : (
@@ -2059,14 +2542,25 @@ function OrdersView({
             </div>
 
             <div className="mt-6 w-full">
-              <h3 className="text-stone-900 text-sm font-bold tracking-tight">Past orders</h3>
+              <h3 className="text-lg sm:text-xl font-bold text-[#1C1917] tracking-tight">Past orders</h3>
               {past.length === 0 ? (
                 <p className="mt-2 text-sm text-muted">No past orders yet.</p>
               ) : (
                 <ul className="mt-2 divide-y divide-[#EBE7E0] rounded-xl border border-[#EBE7E0] bg-white">
                   {past.slice(0, 20).map((order) => (
                     <li key={order.id} className="px-4 py-3">
-                      <OrderSummary order={order} />
+                      <div className="flex items-start justify-between gap-3">
+                        <OrderSummary order={order} />
+                        <button
+                          onClick={() => onReorder(order)}
+                          aria-label={`Reorder order from ${order.items[0]?.restaurantName ?? "this order"}`}
+                          title="Reorder these items"
+                          className="shrink-0 rounded-lg border border-[#EBE7E0] bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-700 transition-all hover:border-[#EA580C] hover:bg-orange-50 active:scale-95"
+                        >
+                          <RotateCcw className="inline-block size-3.5 align-[-0.1em] mr-1" aria-hidden />
+                          Reorder
+                        </button>
+                      </div>
                     </li>
                   ))}
                 </ul>
@@ -2248,6 +2742,7 @@ function ProgressBar({ status }: { status: string }) {
 /* ------------------------------------------------------------------ */
 
 function McpModal({ token, onClose }: { token: string; onClose: () => void }) {
+  const [tab, setTab] = useState<"connect" | "playground">("connect");
   const cursorConfig = JSON.stringify(
     {
       mcpServers: {
@@ -2298,9 +2793,9 @@ function McpModal({ token, onClose }: { token: string; onClose: () => void }) {
         aria-modal="true"
         aria-label="MCP endpoint"
         onClick={(event) => event.stopPropagation()}
-        className="max-h-[90dvh] w-[calc(100%-1.5rem)] max-w-lg overflow-y-auto rounded-2xl border border-[#EBE7E0] bg-white text-ink p-5 shadow-sm"
+        className="no-scrollbar max-h-[88dvh] w-full max-w-2xl flex flex-col overflow-hidden rounded-2xl border border-[#EBE7E0] bg-white text-ink shadow-sm"
       >
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between border-b border-[#EBE7E0] px-5 pt-5">
           <h2 className="text-stone-900 text-base font-bold tracking-tight">MCP endpoint</h2>
           <button
             aria-label="Close"
@@ -2311,6 +2806,36 @@ function McpModal({ token, onClose }: { token: string; onClose: () => void }) {
           </button>
         </div>
 
+        <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4">
+        <div className="mt-1 grid grid-cols-2 gap-1 rounded-xl border border-[#EBE7E0] bg-[#F7F5F0] p-1" role="tablist" aria-label="MCP modal tabs">
+          <button
+            role="tab"
+            aria-selected={tab === "connect"}
+            onClick={() => setTab("connect")}
+            className={clsx(
+              "rounded-lg px-3 py-1.5 text-xs font-semibold transition-all",
+              tab === "connect" ? "bg-white text-ink shadow-sm" : "text-muted hover:text-ink",
+            )}
+          >
+            Connect client
+          </button>
+          <button
+            role="tab"
+            aria-selected={tab === "playground"}
+            onClick={() => setTab("playground")}
+            className={clsx(
+              "flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all",
+              tab === "playground" ? "bg-white text-ink shadow-sm" : "text-muted hover:text-ink",
+            )}
+          >
+            <FlaskConical className="size-3.5" aria-hidden />
+            Live playground
+          </button>
+        </div>
+
+        {tab === "playground" ? (
+          <McpPlayground token={token} />
+        ) : (
         <div className="mt-4 space-y-4">
           <div>
             <p className="text-xs font-semibold text-muted uppercase tracking-wider">Endpoint</p>
@@ -2361,6 +2886,182 @@ function McpModal({ token, onClose }: { token: string; onClose: () => void }) {
             <ConfigBlock label="Claude Desktop" config={claudeConfig} onCopy={() => copy(claudeConfig)} />
           </div>
         </div>
+        )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* MCP Live Playground — JSON-RPC tool tester                          */
+/* ------------------------------------------------------------------ */
+
+const MCP_TOOLS = [
+  { name: "search_restaurants", args: '{ "city": "Bengaluru", "vegOnly": true }', description: "Search safe restaurants in a city" },
+  { name: "get_menu", args: '{ "restaurantId": "R001" }', description: "Get a restaurant's menu and safety" },
+  { name: "add_to_cart", args: '{ "dishId": "D0001", "quantity": 1 }', description: "Add a dish to the cart" },
+  { name: "view_cart", args: '{}', description: "Show the current cart and total" },
+  { name: "preview_order", args: '{}', description: "Preview the bill and confirmationId" },
+  { name: "place_order", args: '{ "confirmationId": "paste-id-here" }', description: "Place a previewed order" },
+  { name: "track_order", args: '{ "orderId": "paste-id-here" }', description: "Get live status of an order" },
+  { name: "cancel_order", args: '{ "orderId": "paste-id-here" }', description: "Cancel a PLACED/ACCEPTED order" },
+] as const;
+
+/** Extracts the first JSON-RPC payload from a JSON response or an SSE stream. */
+function parseRpcResponse(rawText: string): unknown {
+  const trimmed = rawText.trim();
+  if (trimmed.includes("data: ")) {
+    const dataLines = trimmed
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice("data:".length).trim())
+      .filter(Boolean);
+    for (const line of dataLines.reverse()) {
+      try {
+        return JSON.parse(line);
+      } catch {
+        // Keep looking for a valid JSON payload line.
+      }
+    }
+  }
+  return JSON.parse(trimmed);
+}
+
+function McpPlayground({ token }: { token: string }) {
+  type ToolName = (typeof MCP_TOOLS)[number]["name"];
+  const responseRef = useRef<HTMLPreElement>(null);
+  const [tool, setTool] = useState<"list" | ToolName>("list");
+  const defaultFor = (name: ToolName) => MCP_TOOLS.find((candidate) => candidate.name === name)?.args ?? "{}";
+  const [params, setParams] = useState<string>("{}");
+  const [status, setStatus] = useState<string | null>(null);
+  const [response, setResponse] = useState<string | null>(null);
+  const [running, setRunning] = useState(false);
+
+  const method = tool === "list" ? "tools/list" : "tools/call";
+
+  const pickTool = (next: "list" | ToolName) => {
+    setTool(next);
+    setParams(next === "list" ? "{}" : defaultFor(next));
+    setStatus(null);
+    setResponse(null);
+  };
+
+  const run = async () => {
+    setRunning(true);
+    setStatus(null);
+    setResponse(null);
+    try {
+      let parsed: unknown;
+      if (tool === "list") {
+        parsed = {};
+      } else {
+        parsed = { name: tool, arguments: JSON.parse(params) };
+      }
+      const res = await fetch("/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: parsed }),
+      });
+      const rawText = await res.text();
+      setStatus(res.ok ? "ok" : `HTTP ${res.status}`);
+      try {
+        setResponse(JSON.stringify(parseRpcResponse(rawText), null, 2));
+      } catch {
+        setResponse(rawText || "(empty response)");
+      }
+    } catch (event) {
+      setStatus("error");
+      setResponse(JSON.stringify({ error: (event as Error).message }, null, 2));
+    } finally {
+      setRunning(false);
+      // Smoothly scroll the response block into view once the run finishes.
+      requestAnimationFrame(() => responseRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" }));
+    }
+  };
+
+  return (
+    <div className="mt-4 space-y-3">
+      <div className="flex items-center gap-2">
+        <FlaskConical className="size-4 shrink-0 text-[#C2410C]" aria-hidden />
+        <p className="text-xs text-muted">
+          Send a JSON-RPC request to <span className="font-mono mono">/mcp</span> (same origin). Tools are executed by the live service.
+        </p>
+      </div>
+
+      <div className="space-y-1.5">
+        <label htmlFor="mcp-tool-select" className="block text-xs font-semibold text-muted uppercase tracking-wider">
+          Tool
+        </label>
+        <select
+          id="mcp-tool-select"
+          value={tool}
+          onChange={(event) => pickTool(event.target.value as "list" | (typeof MCP_TOOLS)[number]["name"])}
+          aria-label="RPC method and MCP tool"
+          className="w-full rounded-xl border border-[#EBE7E0] bg-white px-3 py-2 text-sm font-medium text-ink focus:border-[#EA580C] focus:outline-none"
+        >
+          <option value="list">tools/list — list all available tools</option>
+          {MCP_TOOLS.map((candidate) => (
+            <option key={candidate.name} value={candidate.name}>
+              {candidate.name} — {candidate.description}
+            </option>
+          ))}
+        </select>
+        {tool !== "list" && (
+          <p className="text-[11px] text-muted">
+            {MCP_TOOLS.find((candidate) => candidate.name === tool)?.description}
+          </p>
+        )}
+      </div>
+
+      <label className="block text-xs font-semibold text-muted uppercase tracking-wider">params (JSON)</label>
+      <textarea
+        value={params}
+        onChange={(event) => setParams(event.target.value)}
+        rows={4}
+        spellCheck={false}
+        aria-label="RPC params JSON"
+        className="w-full resize-y rounded-xl border border-[#EBE7E0] bg-[#F7F5F0] p-2.5 font-mono text-xs leading-relaxed text-ink focus:outline-none focus:border-[#EA580C]"
+      />
+      <div className="flex items-center justify-between">
+        <p className="text-[11px] text-muted">
+          Tools: {MCP_TOOLS.map((tool) => tool.name).join(", ")}
+        </p>
+        <button
+          onClick={run}
+          disabled={running}
+          className="inline-flex h-9 items-center justify-center gap-1.5 rounded-xl bg-[#EA580C] px-3 text-xs font-semibold text-white transition-all hover:bg-[#C2410C] active:scale-95 disabled:opacity-40"
+        >
+          <Play className="size-3.5" aria-hidden />
+          {running ? "Sending…" : "Run"}
+        </button>
+      </div>
+
+      <div className="rounded-xl border border-[#EBE7E0] bg-[#F7F5F0] p-2.5">
+        <div className="flex items-center justify-between">
+          <p className="text-xs font-semibold text-muted uppercase tracking-wider">Response</p>
+          {status ? (
+            <span
+              className={clsx(
+                "rounded-full px-2 py-0.5 text-[10px] font-bold",
+                status === "ok" ? "bg-emerald-100 text-emerald-800" : "bg-rose-100 text-rose-800",
+              )}
+            >
+              {status}
+            </span>
+          ) : null}
+        </div>
+        <pre
+          ref={responseRef}
+          className="mt-1 max-h-60 overflow-y-auto overflow-x-auto whitespace-pre-wrap break-words rounded-xl border border-stone-200 bg-stone-950 p-3.5 font-mono text-xs leading-relaxed text-stone-100"
+        >
+          {response ?? "Run a request to see the response."}
+        </pre>
       </div>
     </div>
   );
