@@ -10,13 +10,19 @@ export async function GET(req: Request) {
   const params = new URL(req.url).searchParams;
   const query = params.get("query") ?? undefined;
   const cuisine = params.get("cuisine") ?? undefined;
-  const vegOnly = params.get("vegOnly") === "1";
-  const spiceLevel = params.get("spiceLevel") ?? undefined;
+  // Only include numeric filters when present AND positive; never send 0/NaN/empty.
+  const rawMaxPrice = params.get("maxPrice");
+  const maxPrice = rawMaxPrice !== null && rawMaxPrice !== "" && Number(rawMaxPrice) > 0 ? Number(rawMaxPrice) : undefined;
+  const rawMinRating = params.get("minRating");
+  const minRating = rawMinRating !== null && rawMinRating !== "" && Number(rawMinRating) > 0 ? Number(rawMinRating) : undefined;
+  const rawMaxEta = params.get("maxEta");
+  const maxEta = rawMaxEta !== null && rawMaxEta !== "" && Number(rawMaxEta) > 0 ? Number(rawMaxEta) : undefined;
+  // vegOnly is on only when explicitly "true".
+  const vegOnly = params.get("vegOnly") === "true" ? true : undefined;
+  const rawSpice = params.get("spiceLevel");
+  const spiceLevel = rawSpice === "mild" || rawSpice === "medium" || rawSpice === "spicy" ? rawSpice : undefined;
 
-  const filters: SearchParams = { query, cuisine, vegOnly };
-  if (spiceLevel === "mild" || spiceLevel === "medium" || spiceLevel === "spicy") {
-    filters.spiceLevel = spiceLevel;
-  }
+  const filters: SearchParams = { query, cuisine, vegOnly, spiceLevel, maxPrice, minRating, maxEta };
 
   try {
     const { results, hint } = await searchRestaurants(user.id, filters);

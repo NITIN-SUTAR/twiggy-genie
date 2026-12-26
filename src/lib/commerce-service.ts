@@ -178,6 +178,7 @@ export async function searchRestaurants(userId: string, params: SearchParams = {
   const restaurants = await prisma.restaurant.findMany({
     where: {
       city: { equals: params.city?.trim() || user.city, mode: "insensitive" },
+      isOpen: true,
       ...(cuisine ? { cuisine: contains(cuisine) } : {}),
       ...(minRating !== undefined ? { rating: { gte: minRating } } : {}),
       ...(query
@@ -199,9 +200,11 @@ export async function searchRestaurants(userId: string, params: SearchParams = {
       const named = query ? r.dishes.filter((d) => d.name.toLowerCase().includes(query.toLowerCase())) : [];
       const matching = named.length > 0 ? named : r.dishes;
       const safe = matching.filter((d) => !blockedReason(user, d));
+      // For a non-veg profile, surface non-veg dishes first so they aren't pushed past the sample cap.
+      const prioritized = user.diet === "nonveg" ? [...safe].sort((a, b) => Number(b.diet === "nonveg") - Number(a.diet === "nonveg")) : safe;
       return {
         ...restaurantInfo(r),
-        sampleDishes: safe.slice(0, MAX_SAMPLE_DISHES).map(dishInfo),
+        sampleDishes: prioritized.slice(0, MAX_SAMPLE_DISHES).map(dishInfo),
         matchingDishes: matching.length,
         // Tells the agent that matches exist but this user's diet or allergens rule them out.
         dishesHiddenForSafety: matching.length - safe.length,

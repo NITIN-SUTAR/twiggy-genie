@@ -50,6 +50,15 @@ import { DIETS } from "@/lib/guardrails";
 
 type ViewTab = "chat" | "explore" | "orders";
 type ExploreFilter = "all" | "veg" | "spicy" | "cheap";
+interface DishInfo {
+  id: string;
+  name: string;
+  price: number;
+  diet: string;
+  spiceLevel: string;
+  allergens: string[];
+}
+
 interface RestaurantHit {
   id: string;
   name: string;
@@ -61,8 +70,15 @@ interface RestaurantHit {
   etaMinutes: number;
   isOpen: boolean;
   description?: string;
-  sampleDishes: { id: string; name: string; price: number; diet: string; spiceLevel: string; allergens: string[] }[];
+  sampleDishes: DishInfo[];
+  dishes?: DishInfo[];
+  items?: DishInfo[];
   dishesHiddenForSafety?: number;
+}
+
+/** Safe dish array on a restaurant, tolerant of the sampleDishes/dishes/items field name. */
+function getDishes(restaurant: RestaurantHit): RestaurantHit["sampleDishes"] {
+  return restaurant.sampleDishes ?? restaurant.dishes ?? restaurant.items ?? [];
 }
 
 const TOKEN_KEY = "twiggy-token";
@@ -172,6 +188,7 @@ export default function Home() {
   const [tab, setTab] = useState<ViewTab>("chat");
   const [restaurants, setRestaurants] = useState<RestaurantHit[]>([]);
   const [restaurantQuery, setRestaurantQuery] = useState("");
+  const [exploreFilter, setExploreFilter] = useState<ExploreFilter>("all");
   const [restaurantLoading, setRestaurantLoading] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [cityMenuOpen, setCityMenuOpen] = useState(false);
@@ -275,6 +292,8 @@ export default function Home() {
   async function switchToDemo(demoToken: string) {
     await stop();
     startSession(await loginDemo(demoToken));
+    // Refresh the Explore feed immediately with the new profile's bearer token when on Explore.
+    if (tab === "explore") void searchRestaurants(restaurantQuery, exploreFilter);
   }
 
   async function sendSuggestion(suggestion: Suggestion) {
@@ -308,14 +327,23 @@ export default function Home() {
     }
   }
 
-  /** Browses safe restaurants via GET /api/restaurants. */
-  async function searchRestaurants(query: string) {
+  /** Browses safe restaurants via GET /api/restaurants (Bearer token required). */
+  async function searchRestaurants(query: string, filter: ExploreFilter) {
     setRestaurantLoading(true);
     try {
       const params = new URLSearchParams();
+      // Only include non-empty filters; "All" omits query/maxPrice/spiceLevel/vegOnly entirely.
       if (query.trim()) params.set("query", query.trim());
-      const data = await api<{ results: RestaurantHit[]; hint?: string | null }>(`/api/restaurants?${params.toString()}`);
-      setRestaurants(data.results);
+      if (filter === "veg") params.set("vegOnly", "true");
+      else if (filter === "spicy") params.set("spiceLevel", "spicy");
+      else if (filter === "cheap") params.set("maxPrice", "300");
+      const data = await api<RestaurantHit[] | { results: RestaurantHit[]; hint?: string | null }>(
+        `/api/restaurants?${params.toString()}`,
+        token.current,
+      );
+      // Normalize whether the endpoint returned a bare array or { results, hint }.
+      const list = Array.isArray(data) ? data : (data?.results ?? []);
+      setRestaurants(list);
     } catch {
       setRestaurants([]);
     } finally {
@@ -325,9 +353,9 @@ export default function Home() {
 
   useEffect(() => {
     if (tab !== "explore") return;
-    const id = setTimeout(() => void searchRestaurants(restaurantQuery), 300);
+    const id = setTimeout(() => void searchRestaurants(restaurantQuery, exploreFilter), 300);
     return () => clearTimeout(id);
-  }, [tab, restaurantQuery]);
+  }, [tab, restaurantQuery, exploreFilter]);
 
   /** Updates the city immediately via PATCH /api/me. */
   async function changeCity(city: string) {
@@ -339,7 +367,7 @@ export default function Home() {
         body: { city },
       });
       setSession({ ...session, user });
-      if (tab === "explore") void searchRestaurants(restaurantQuery);
+      if (tab === "explore") void searchRestaurants(restaurantQuery, exploreFilter);
       void refresh();
     } catch {
       // Keep the current city on failure.
@@ -548,8 +576,11 @@ export default function Home() {
               loading={restaurantLoading}
               query={restaurantQuery}
               onQueryChange={setRestaurantQuery}
+              filter={exploreFilter}
+              onFilterChange={setExploreFilter}
               onAdd={addFromExplore}
               city={session?.user.city ?? "Bengaluru"}
+              diet={session?.user.diet ?? "veg"}
             />
           ) : tab === "orders" ? (
             <OrdersView
@@ -1831,29 +1862,43 @@ function ExploreView({
   loading,
   query,
   onQueryChange,
+  filter,
+  onFilterChange,
   onAdd,
   city,
+  diet,
 }: {
   restaurants: RestaurantHit[];
   loading: boolean;
   query: string;
   onQueryChange: (value: string) => void;
+  filter: ExploreFilter;
+  onFilterChange: (filter: ExploreFilter) => void;
   onAdd: (dishId: string) => void;
   city: string;
+  diet: string;
 }) {
-  const [filter, setFilter] = useState<ExploreFilter>("all");
-
-  const filtered = restaurants.filter((restaurant) => {
-    const safe = restaurant.sampleDishes.filter((dish) => !vegFilter(dish, filter));
-    return safe.length > 0;
-  });
-
-  // Flatten all matching dishes with their restaurant context.
-  const dishRows = filtered.flatMap((restaurant) =>
-    restaurant.sampleDishes
-      .filter((dish) => vegFilter(dish, filter))
-      .map((dish) => ({ dish, restaurant })),
-  );
+  // The server already applied the active filter. Flatten, dedupe by normalized name, and when the
+  // active profile is non-veg, surface non-veg dishes first at the top of the feed.
+  const prioritizeNonVeg = diet === "nonveg";
+  const seen = new Set<string>();
+  const dishRows = restaurants
+    .flatMap((restaurant) =>
+      getDishes(restaurant).map((dish) => ({ dish, restaurant })),
+    )
+    .filter(({ dish }) => {
+      const key = dish.name.trim().toLowerCase();
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .sort((a, b) => {
+      if (!prioritizeNonVeg) return 0;
+      const aNonVeg = a.dish.diet === "nonveg" ? 0 : 1;
+      const bNonVeg = b.dish.diet === "nonveg" ? 0 : 1;
+      if (aNonVeg !== bNonVeg) return aNonVeg - bNonVeg;
+      return 0;
+    });
 
   return (
     <div className="flex min-h-0 w-full flex-col items-center overflow-y-auto">
@@ -1880,7 +1925,7 @@ function ExploreView({
           {EXPLORE_FILTERS.map((option) => (
             <button
               key={option.id}
-              onClick={() => setFilter(option.id)}
+              onClick={() => onFilterChange(option.id)}
               aria-pressed={filter === option.id}
               className={clsx(
                 "rounded-full border px-3 py-1 text-xs font-semibold transition-all duration-150 active:scale-95",
@@ -1946,20 +1991,6 @@ function ExploreView({
       </div>
     </div>
   );
-}
-
-/** Applies the active Explore filter (All / Veg / Spicy / Under ₹300) to a dish. */
-function vegFilter(dish: { diet: string; spiceLevel: string; price: number }, filter: ExploreFilter): boolean {
-  switch (filter) {
-    case "veg":
-      return dish.diet === "veg";
-    case "spicy":
-      return dish.spiceLevel === "spicy";
-    case "cheap":
-      return dish.price <= 300;
-    default:
-      return true;
-  }
 }
 
 /* ------------------------------------------------------------------ */
