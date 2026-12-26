@@ -34,8 +34,9 @@ const jetBrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Twiggy Genie",
+  title: "Twiggy Genie — AI Food Ordering Assistant",
   description: "Order food by chat. Diet, allergy and spending rules are enforced in code.",
+  icons: { icon: "/nav-logo.webp", apple: "/nav-logo.webp" },
 };
 
 export const viewport: Viewport = { themeColor: "#FAF8F5" };
