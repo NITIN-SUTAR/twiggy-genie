@@ -125,17 +125,19 @@ async function testMcp() {
   check("8 tools with descriptions", tools.length === 8 && names.every((n) => tools.find((t) => t.name === n)?.description));
 
   // Search and menu
-  const all = (await call("search_restaurants")).data;
+  // search_restaurants returns { results, hint } (hint when nothing matches); unwrap to the array.
+  const asResults = (data: any) => (Array.isArray(data) ? data : data?.results ?? []);
+  const all = asResults((await call("search_restaurants")).data);
   check("search defaults to the user's city, 15 results", all.length === 15 && all.every((r: any) => r.city === "Bengaluru"));
   check("search samples are safe for the user", all.every((r: any) => r.sampleDishes.every((d: any) => passesSafety(user, d))));
-  const quick = (await call("search_restaurants", { city: "pune", maxEta: 35, minRating: 3.5, maxPrice: 250, vegOnly: true })).data;
+  const quick = asResults((await call("search_restaurants", { city: "pune", maxEta: 35, minRating: 3.5, maxPrice: 250, vegOnly: true })).data);
   check(
     "search filters: city, maxEta, minRating, maxPrice, vegOnly",
     quick.length > 0 &&
       quick.every((r: any) => r.city === "Pune" && r.etaMinutes <= 35 && r.rating >= 3.5 && r.sampleDishes.every((d: any) => d.price <= 250 && d.diet === "veg")),
     quick,
   );
-  const biryani = (await call("search_restaurants", { query: "paneer biryani", city: "Mumbai" })).data;
+  const biryani = asResults((await call("search_restaurants", { query: "paneer biryani", city: "Mumbai" })).data);
   check("search finds dishes by name", biryani.length > 0 && biryani.every((r: any) => r.sampleDishes.every((d: any) => d.name.includes("Paneer Biryani"))));
 
   const menu = (await call("get_menu", { restaurantId: "R001" })).data;
@@ -198,7 +200,7 @@ async function testMcp() {
 
   // Tracking: move createdAt back instead of waiting
   const age = (seconds: number) => prisma.order.update({ where: { id: order.id }, data: { createdAt: new Date(Date.now() - seconds * 1000) } });
-  for (const [seconds, status] of [[5, "PLACED"], [45, "ACCEPTED"], [120, "PREPARING"], [200, "OUT_FOR_DELIVERY"], [400, "DELIVERED"]] as const) {
+  for (const [seconds, status] of [[5, "PLACED"], [15, "ACCEPTED"], [30, "PREPARING"], [45, "OUT_FOR_DELIVERY"], [60, "DELIVERED"]] as const) {
     await age(seconds);
     const tracked = (await call("track_order", { orderId: order.id })).data;
     const stored = await prisma.order.findUniqueOrThrow({ where: { id: order.id } });
@@ -207,12 +209,12 @@ async function testMcp() {
   check("another user cannot see the order", (await stranger.call("track_order", { orderId: order.id })).text.startsWith("ORDER_NOT_FOUND"));
 
   await prisma.order.update({ where: { id: order.id }, data: { status: "PLACED" } });
-  await age(120);
+  await age(30);
   check("stale PLACED order that is being cooked cannot be cancelled", (await call("cancel_order", { orderId: order.id })).text.includes("already preparing"));
   await prisma.order.update({ where: { id: order.id }, data: { status: "PLACED" } });
-  await age(45);
+  await age(15);
   check("ACCEPTED order can be cancelled", (await call("cancel_order", { orderId: order.id })).data?.status === "CANCELLED");
-  await age(400);
+  await age(60);
   check("cancelled order stays cancelled", (await call("track_order", { orderId: order.id })).data.status === "CANCELLED");
   check("cancelling twice fails", (await call("cancel_order", { orderId: order.id })).text.includes("already cancelled"));
 }

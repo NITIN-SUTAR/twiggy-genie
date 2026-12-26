@@ -44,21 +44,13 @@ function defineTool<Schema extends z.ZodObject>(
         try {
           parsed = inputSchema.parse(input);
         } catch (error) {
-          return {
-            ok: false,
-            error: toPublicMessage(error),
-            instruction: NO_INPUT_INSTRUCTION,
-          };
+          throw new Error(toPublicMessage(error));
         }
         return await run(userId, parsed);
       } catch (error) {
-        // Never let a tool throw an unhandled error that surfaces as INTERNAL_ERROR.
-        // Return the public-facing ok:false envelope so the LLM can react in the same turn.
-        return {
-          ok: false,
-          error: toPublicMessage(error),
-          instruction: NO_INPUT_INSTRUCTION,
-        };
+        // Rethrow business/guardrail errors so the MCP layer returns their message and the chat
+        // agent records an output-error with the code (never a raw INTERNAL_ERROR string).
+        throw new Error(toPublicMessage(error));
       }
     },
   };
@@ -90,7 +82,7 @@ export const COMMERCE_TOOLS = {
       maxEta: z.number().positive().optional().describe("Longest delivery time in minutes"),
     }),
     annotations: { readOnlyHint: true },
-    run: searchRestaurants,
+    run: async (userId, params) => (await searchRestaurants(userId, params)).results,
   }),
 
   get_menu: defineTool({

@@ -383,10 +383,10 @@ export async function placeOrder(
 
 const ORDER_STAGES = [
   { status: "PLACED", fromSeconds: 0 },
-  { status: "ACCEPTED", fromSeconds: 30 },
-  { status: "PREPARING", fromSeconds: 90 },
-  { status: "OUT_FOR_DELIVERY", fromSeconds: 180 },
-  { status: "DELIVERED", fromSeconds: 300 },
+  { status: "ACCEPTED", fromSeconds: 10 },
+  { status: "PREPARING", fromSeconds: 25 },
+  { status: "OUT_FOR_DELIVERY", fromSeconds: 40 },
+  { status: "DELIVERED", fromSeconds: 55 },
 ];
 const CANCELLABLE = ["PLACED", "ACCEPTED"];
 const FINAL = ["DELIVERED", "CANCELLED"];

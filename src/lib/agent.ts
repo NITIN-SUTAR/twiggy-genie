@@ -99,7 +99,7 @@ export function getAvailableModels(): AvailableModel[] {
   return models;
 }
 
-const MAX_STEPS = 4;
+const MAX_STEPS = 6;
 
 interface Preview {
   confirmationId: string;

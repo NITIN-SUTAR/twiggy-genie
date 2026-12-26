@@ -24,7 +24,6 @@ import {
   Compass,
   Copy,
   Flame,
-  Leaf,
   Link2,
   MapPin,
   MessageCircle,
@@ -454,11 +453,11 @@ export default function Home() {
                     aria-selected={active}
                     onClick={() => setTab(item.id)}
                     className={clsx(
-                      "relative inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold transition-all duration-150 active:scale-95",
+                      "relative inline-flex items-center gap-1.5 rounded-full px-3.5 py-2 text-[15px] sm:text-base font-bold tracking-tight transition-all duration-150 active:scale-95",
                       active ? "text-[#EA580C]" : "text-stone-500 hover:text-stone-900",
                     )}
                   >
-                    <Icon className="size-3.5" aria-hidden />
+                    <Icon className="w-[1.125rem] h-[1.125rem]" aria-hidden />
                     {item.label}
                     {active && <span className="absolute inset-x-2 -bottom-[13px] h-0.5 rounded-full bg-[#EA580C]" />}
                   </button>
@@ -685,7 +684,7 @@ function TwiggyLogo() {
 /* Left column — empty state hero                                     */
 /* ------------------------------------------------------------------ */
 
-const ROTATION_WORDS = ["craving?", "hungry for?", "in the mood for?", "ordering tonight?"];
+const ROTATION_WORDS = ["craving?", "hungry for?", "ordering?", "eating today?"];
 
 function EmptyHero({
   greeting,
@@ -767,7 +766,7 @@ function EmptyHero({
         What are you{" "}
         <span
           key={word}
-          className="word-animate inline-block min-w-[220px] whitespace-nowrap font-serif italic font-normal text-[#EA580C] sm:min-w-[280px] py-1 leading-tight"
+          className="word-animate inline-flex flex-wrap items-baseline justify-center gap-x-2 font-serif italic font-normal text-[#EA580C] py-1 leading-tight"
         >
           {word}
         </span>
@@ -776,19 +775,22 @@ function EmptyHero({
         Tell me your budget, delivery time and what to avoid.
       </p>
 
-      <div className="mt-4 grid w-full max-w-md grid-cols-3 gap-3">
+      <div className="mt-4 grid w-full max-w-[330px] sm:max-w-[360px] mx-auto grid-cols-3 gap-2.5">
         {FOOD_PICKS.map((pick) => (
           <button
             key={pick.name}
             disabled={!user}
             onClick={() => onSuggestion({ label: pick.name, text: pick.send })}
-            className="group relative block overflow-hidden rounded-xl border border-[#EBE7E0] text-left disabled:opacity-40 disabled:cursor-not-allowed"
+            className="group relative aspect-square w-full overflow-hidden rounded-2xl border border-[#EBE7E0] text-left disabled:opacity-40 disabled:cursor-not-allowed"
           >
-            <span className={clsx("relative flex h-16 items-center justify-center bg-gradient-to-br", pick.bg)}>
-              <span className="absolute inset-0 bg-black/25" />
-              <span className="relative">{pick.svg}</span>
+            <span className={clsx("relative flex h-full w-full items-center justify-center bg-gradient-to-br", pick.bg)}>
+              <span className="h-full w-full transition-transform duration-300 ease-out group-hover:scale-110">{pick.svg}</span>
+              <span className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/70 via-black/20 to-transparent p-2">
+                <span className="block text-white text-xs sm:text-sm font-extrabold tracking-tight drop-shadow-xs">
+                  {pick.name}
+                </span>
+              </span>
             </span>
-            <span className="block bg-white px-2 py-1.5 text-xs font-semibold text-ink">{pick.name}</span>
           </button>
         ))}
       </div>
@@ -799,7 +801,7 @@ function EmptyHero({
             key={suggestion.label}
             disabled={!user}
             onClick={() => onSuggestion(suggestion)}
-            className="rounded-full border border-[#EBE7E0] bg-white px-4 py-2 text-sm font-medium text-ink transition-all duration-150 hover:border-[#EA580C] hover:bg-orange-50/60 active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
+            className="rounded-full border border-[#EBE7E0] bg-white px-3 py-1.5 text-xs font-medium text-ink transition-all duration-150 hover:border-[#EA580C] hover:bg-orange-50/60 active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
           >
             {suggestion.label}
           </button>
@@ -1014,18 +1016,18 @@ function parseReceipt(text: string): Receipt | null {
 
   for (const rawLine of text.split("\n")) {
     const clean = rawLine.replace(/[*_`]/g, "").trim();
-    if (/confirmation\s*(id)?\s*[:\-–]?\s*(.+)/i.test(clean)) {
-      const m = clean.match(/confirmation\s*(id)?\s*[:\-–]?\s*(.+)/i);
-      if (m) confirmationId = m[2].trim();
+    const confirmationMatch = clean.match(/confirmation\s*(id)?\s*[:\-–]?\s*(.+)/i);
+    if (confirmationMatch?.[2]) {
+      confirmationId = confirmationMatch[2].trim();
       continue;
     }
-    if (/eta\s*[:\-–]?\s*(.+)/i.test(clean)) {
-      const m = clean.match(/eta\s*[:\-–]?\s*(.+)/i);
-      if (m) eta = m[2].trim();
+    const etaMatch = clean.match(/eta\s*[:\-–]?\s*(.+)/i);
+    if (etaMatch?.[1]) {
+      eta = etaMatch[1].trim();
       continue;
     }
     const m = clean.match(RECEIPT_LABEL_PATTERN);
-    if (m) {
+    if (m?.[1] && m?.[2] !== undefined) {
       const label = m[1].replace(/\s+/g, " ").trim();
       const value = m[2].trim();
       if (/grand\s+total/i.test(label)) {
@@ -1444,7 +1446,9 @@ function Composer({
 }) {
   const [input, setInput] = useState("");
   const [placeholderIndex, setPlaceholderIndex] = useState(0);
+  const [showQuickPresets, setShowQuickPresets] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const presetsRef = useRef<HTMLDivElement>(null);
   const canSend = !busy && !disabled && input.trim() !== "";
 
   useEffect(() => {
@@ -1454,6 +1458,57 @@ function Composer({
   }, [mounted]);
 
   const placeholder = INPUT_PLACEHOLDERS[placeholderIndex];
+
+  // Quick Presets popover: close on click-outside, Escape, or selection.
+  useEffect(() => {
+    if (!showQuickPresets) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        setShowQuickPresets(false);
+      }
+    }
+    function onPointerDown(event: MouseEvent) {
+      if (presetsRef.current && !presetsRef.current.contains(event.target as Node)) {
+        setShowQuickPresets(false);
+      }
+    }
+    document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("mousedown", onPointerDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("mousedown", onPointerDown);
+    };
+  }, [showQuickPresets]);
+
+  const QUICK_PRESETS: { section: string; items: { label: string; text: string }[] }[] = [
+    {
+      section: "Smart Filters & Hinglish",
+      items: [
+        { label: "💰 Budget Meal (Under ₹250)", text: "Show me safe meals under ₹250 including delivery" },
+        { label: "🌿 Pure Jain & Mild (Hinglish)", text: "Bhai kuch pure Jain aur mild mangwa do under ₹400" },
+      ],
+    },
+    {
+      section: "Guardrail Live Tests",
+      items: [
+        { label: "🛡️ Test Peanut Allergy Block", text: "Order a dish containing peanuts to test my allergy guardrail" },
+        { label: "👑 ₹2,500 Feast (2x Confirm)", text: "Order 10 paneer biryanis for an office party" },
+      ],
+    },
+    {
+      section: "Cart & Order Actions",
+      items: [
+        { label: "🧾 Preview Cart & Bill", text: "Preview my order and show the final bill" },
+        { label: "🛵 Track Latest Order", text: "Track my latest order" },
+      ],
+    },
+  ];
+
+  function runPreset(text: string) {
+    setShowQuickPresets(false);
+    onSend(text);
+  }
 
   function submit() {
     if (!canSend) return;
@@ -1470,18 +1525,47 @@ function Composer({
       className="shrink-0 pt-2 pb-1"
     >
       <div className="max-w-2xl mx-auto w-full rounded-full bg-white border border-[#E5E0D8] px-3 py-1.5 shadow-xs flex items-center gap-2">
-        <button
-          type="button"
-          onClick={() => {
-            /* quick presets: focus input */
-            textareaRef.current?.focus();
-          }}
-          aria-label="Quick presets"
-          title="Quick presets"
-          className="shrink-0 grid size-9 place-items-center rounded-full text-muted hover:bg-surface hover:text-stone-900"
-        >
-          <Sparkles className="size-4" aria-hidden />
-        </button>
+        <div className="relative shrink-0" ref={presetsRef}>
+          <button
+            type="button"
+            onClick={() => setShowQuickPresets((prev) => !prev)}
+            aria-label="Quick presets"
+            aria-haspopup="dialog"
+            aria-expanded={showQuickPresets}
+            title="Quick presets"
+            className="grid size-9 place-items-center rounded-full text-muted hover:bg-surface hover:text-stone-900"
+          >
+            <Sparkles className="size-4" aria-hidden />
+          </button>
+          {showQuickPresets && (
+            <div
+              role="dialog"
+              aria-label="Quick presets"
+              onClick={(event) => event.stopPropagation()}
+              className="absolute bottom-full left-0 z-40 mb-2 w-72 rounded-2xl border border-[#EBE7E0] bg-white p-2 shadow-lg"
+            >
+              {QUICK_PRESETS.map((group) => (
+                <div key={group.section} className="mb-1 last:mb-0">
+                  <p className="px-2 pb-1 pt-1.5 font-mono text-[10px] font-bold uppercase tracking-wider text-muted">
+                    {group.section}
+                  </p>
+                  <div className="space-y-0.5">
+                    {group.items.map((item) => (
+                      <button
+                        key={item.label}
+                        type="button"
+                        onClick={() => runPreset(item.text)}
+                        className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs font-medium text-stone-700 transition-colors hover:bg-orange-50 active:scale-[0.99]"
+                      >
+                        {item.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
         <textarea
           ref={textareaRef}
           value={input}
@@ -1758,26 +1842,28 @@ function ExploreView({
   city: string;
 }) {
   const [filter, setFilter] = useState<ExploreFilter>("all");
-  const [vegOnly, setVegOnly] = useState(false);
 
   const filtered = restaurants.filter((restaurant) => {
-    const safe = restaurant.sampleDishes.filter((dish) => !vegOnly || dish.diet === "veg");
-    if (safe.length === 0) return false;
-    if (filter === "veg" && !safe.some((d) => d.diet === "veg")) return false;
-    if (filter === "spicy" && !safe.some((d) => d.spiceLevel === "spicy")) return false;
-    if (filter === "cheap" && !safe.some((d) => d.price <= 300)) return false;
-    return true;
+    const safe = restaurant.sampleDishes.filter((dish) => !vegFilter(dish, filter));
+    return safe.length > 0;
   });
+
+  // Flatten all matching dishes with their restaurant context.
+  const dishRows = filtered.flatMap((restaurant) =>
+    restaurant.sampleDishes
+      .filter((dish) => vegFilter(dish, filter))
+      .map((dish) => ({ dish, restaurant })),
+  );
 
   return (
     <div className="flex min-h-0 w-full flex-col items-center overflow-y-auto">
       <div className="w-full max-w-4xl flex flex-col items-center text-center">
-        <div className="flex flex-col items-center gap-3">
-          <h2 className="text-stone-900 text-base font-bold tracking-tight">Explore</h2>
-          <p className="text-sm text-muted">Exploring top safe dishes in {city}</p>
+        <div className="flex flex-col items-center gap-1">
+          <h2 className="font-serif italic text-3xl sm:text-4xl font-normal text-[#1C1917] tracking-tight">Explore</h2>
+          <p className="text-sm text-muted">Curated safe dishes available right now in {city}</p>
         </div>
 
-        <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+        <div className="mt-3 flex w-full flex-wrap items-center justify-center gap-2">
           <div className="relative">
             <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-stone-400" aria-hidden />
             <input
@@ -1788,19 +1874,6 @@ function ExploreView({
               className="w-full rounded-xl border border-[#E5E0D8] bg-white py-2 pl-9 pr-3 text-sm text-ink placeholder:text-stone-400 focus:border-[#EA580C] focus:outline-none sm:w-64"
             />
           </div>
-          <button
-            onClick={() => setVegOnly((v) => !v)}
-            aria-pressed={vegOnly}
-            className={clsx(
-              "h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition-all duration-150 active:scale-95",
-              vegOnly
-                ? "bg-safe text-white border-safe"
-                : "bg-white text-stone-700 border-[#EBE7E0] hover:bg-surface",
-            )}
-          >
-            <Leaf className="size-3.5" aria-hidden />
-            Veg
-          </button>
         </div>
 
         <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
@@ -1824,90 +1897,69 @@ function ExploreView({
 
       <div className="w-full max-w-4xl px-1 pb-4 pt-6">
         {loading ? (
-          <div className="grid gap-4 sm:grid-cols-2">
-            {[0, 1, 2, 3].map((i) => (
-              <div key={i} className="h-40 animate-pulse rounded-2xl bg-[#F7F5F0]" />
+          <div className="space-y-3">
+            {[0, 1, 2, 3, 4].map((i) => (
+              <div key={i} className="h-16 animate-pulse rounded-xl bg-[#F7F5F0]" />
             ))}
           </div>
-        ) : filtered.length === 0 ? (
+        ) : dishRows.length === 0 ? (
           <p className="py-12 text-center text-sm text-muted">No open places match that search. Try a different dish or filter.</p>
         ) : (
-          <div className="grid gap-4 sm:grid-cols-2">
-            {filtered.map((restaurant) => (
-              <article
-                key={restaurant.id}
-                className="flex flex-col rounded-2xl border border-[#EBE7E0] bg-white p-4 shadow-xs transition-all duration-150 hover:border-[#EA580C]"
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <h3 className="font-bold text-stone-900">{restaurant.name}</h3>
-                    <p className="text-xs text-stone-600">
-                      {restaurant.cuisine} · {restaurant.city} · ★ {restaurant.rating.toFixed(1)}
-                    </p>
+          <ul className="divide-y divide-[#EBE7E0] overflow-hidden rounded-xl border border-[#EBE7E0] bg-white">
+            {dishRows.map(({ dish, restaurant }) => (
+              <li key={dish.id} className="flex flex-col gap-2 p-4 sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <DietMark diet={dish.diet} />
+                    <span className="text-sm font-semibold text-stone-900">{dish.name}</span>
+                    <span className="rounded bg-[#F7F5F0] px-1.5 py-0.5 text-[10px] font-semibold text-stone-600">
+                      {dish.spiceLevel}
+                    </span>
                   </div>
-                  <span
-                    className={clsx(
-                      "shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold",
-                      restaurant.isOpen ? "bg-safe-bg text-safe border border-safe/40" : "bg-[#F7F5F0] text-stone-500 border border-[#EBE7E0]",
-                    )}
-                  >
-                    {restaurant.isOpen ? "Open" : "Closed"}
-                  </span>
-                </div>
-
-                <ul className="mt-3 space-y-3 border-t border-dashed border-[#EBE7E0] pt-3">
-                  {restaurant.sampleDishes.slice(0, 3).map((dish) => (
-                    <li key={dish.id} className="flex items-start justify-between gap-2">
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <span
-                            className={clsx(
-                              "size-2 shrink-0 rounded-full",
-                              dish.diet === "veg" ? "bg-safe" : dish.diet === "nonveg" ? "bg-[#9C2B2B]" : "bg-[#9C740C]",
-                            )}
-                            aria-hidden
-                          />
-                          <span className="text-sm font-semibold text-stone-900">{dish.name}</span>
-                          <span className="rounded bg-[#F7F5F0] px-1.5 py-0.5 text-[10px] font-semibold text-stone-600">
-                            {dish.spiceLevel}
-                          </span>
-                        </div>
-                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                          <span className="rounded-md bg-orange-50 px-2 py-0.5 text-[11px] font-bold text-[#C2410C] tabular-nums">
-                            ₹{dish.price}
-                          </span>
-                          <span className="inline-flex items-center gap-1 rounded-md bg-[#F7F5F0] px-2 py-0.5 text-[11px] font-semibold text-stone-600">
-                            <Clock className="size-3" aria-hidden /> {restaurant.etaMinutes || 28} mins
-                          </span>
-                          <span className="inline-flex items-center gap-1 rounded-md bg-[#F7F5F0] px-2 py-0.5 text-[11px] font-semibold text-stone-600">
-                            <MapPin className="size-3" aria-hidden /> {(restaurant.distanceKm ?? 2.4).toFixed(1)} km
-                          </span>
-                        </div>
-                      </div>
-                      <button
-                        onClick={() => onAdd(dish.id)}
-                        aria-label={`Add ${dish.name} to cart`}
-                        className="inline-flex h-9 shrink-0 items-center gap-1 rounded-xl bg-[#EA580C] px-3 text-xs font-semibold text-white transition-all hover:bg-[#C2410C] active:scale-95"
-                      >
-                        <Plus className="size-3.5" aria-hidden />
-                        Add to cart
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-
-                {restaurant.dishesHiddenForSafety && restaurant.dishesHiddenForSafety > 0 && (
-                  <p className="mt-2 text-[11px] text-amber-700">
-                    {restaurant.dishesHiddenForSafety} dish(s) hidden for safety
+                  <p className="mt-0.5 text-xs text-stone-500">
+                    {restaurant.name} · ★ {restaurant.rating.toFixed(1)}
                   </p>
-                )}
-              </article>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                    <span className="rounded-md bg-orange-50 px-2 py-0.5 text-[11px] font-bold text-[#C2410C] tabular-nums">
+                      ₹{dish.price}
+                    </span>
+                    <span className="inline-flex items-center gap-1 rounded-md bg-[#F7F5F0] px-2 py-0.5 text-[11px] font-semibold text-stone-600">
+                      <Clock className="size-3" aria-hidden /> {restaurant.etaMinutes || 28} mins
+                    </span>
+                    <span className="inline-flex items-center gap-1 rounded-md bg-[#F7F5F0] px-2 py-0.5 text-[11px] font-semibold text-stone-600">
+                      <MapPin className="size-3" aria-hidden /> {(restaurant.distanceKm ?? 2.4).toFixed(1)} km
+                    </span>
+                  </div>
+                </div>
+                <button
+                  onClick={() => onAdd(dish.id)}
+                  aria-label={`Add ${dish.name} from ${restaurant.name} to cart`}
+                  className="inline-flex h-9 w-full shrink-0 items-center justify-center gap-1 rounded-xl bg-[#EA580C] px-3 text-xs font-semibold text-white transition-all hover:bg-[#C2410C] active:scale-95 sm:w-auto"
+                >
+                  <Plus className="size-3.5" aria-hidden />
+                  Add
+                </button>
+              </li>
             ))}
-          </div>
+          </ul>
         )}
       </div>
     </div>
   );
+}
+
+/** Applies the active Explore filter (All / Veg / Spicy / Under ₹300) to a dish. */
+function vegFilter(dish: { diet: string; spiceLevel: string; price: number }, filter: ExploreFilter): boolean {
+  switch (filter) {
+    case "veg":
+      return dish.diet === "veg";
+    case "spicy":
+      return dish.spiceLevel === "spicy";
+    case "cheap":
+      return dish.price <= 300;
+    default:
+      return true;
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1932,7 +1984,7 @@ function OrdersView({
     <div className="flex min-h-0 w-full flex-col items-center overflow-y-auto">
       <div className="flex w-full max-w-3xl flex-col items-center">
         <div className="text-center">
-          <h2 className="text-stone-900 text-base font-bold tracking-tight">Your Live & Past Orders</h2>
+          <h2 className="font-serif italic text-3xl sm:text-4xl font-normal text-[#1C1917] tracking-tight text-center">Your Live & Past Orders</h2>
           <p className="text-sm text-muted">Track your order in real time and review past deliveries.</p>
         </div>
 

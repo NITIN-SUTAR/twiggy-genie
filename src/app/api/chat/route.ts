@@ -63,6 +63,10 @@ export async function POST(req: Request) {
   // Fail over across providers (Gemini -> Groq -> OpenRouter) on rate limits,
   // tool_use_failed, or transient network errors so the live app never fails.
   const models = getAvailableModels();
+  if (models.length === 0) {
+    // No provider configured: surface a clear missing-key error instead of throwing `undefined`.
+    throw new Error("Genie is not set up yet: GOOGLE_GENERATIVE_AI_API_KEY (or GROQ_API_KEY / OPENROUTER_API_KEY) is missing on the server.");
+  }
   let lastError: unknown;
   for (const availableModel of models) {
     try {
@@ -82,6 +86,9 @@ export async function POST(req: Request) {
       console.error(`Chat: ${availableModel.provider} ${isRateLimited ? `answered ${statusCode}` : isToolUseFailed ? "tool_use_failed" : "transient error"}, failing over`);
       continue;
     }
+  }
+  if (lastError === undefined) {
+    throw new Error("Genie is not set up yet: no LLM provider could be reached. Check your API keys on the server.");
   }
   throw lastError;
 }
