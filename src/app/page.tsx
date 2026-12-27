@@ -715,10 +715,10 @@ export default function Home() {
       prev.active
         ? prev
         : {
-            active: true,
-            participants: sanitizeParticipants([{ id: "host", name: "You (Host)" }]),
-            inviteUrl: `${window.location.origin}/?group=${groupCode ?? ""}${hostToken ? `&host=${encodeURIComponent(hostToken)}` : ""}`,
-          },
+          active: true,
+          participants: sanitizeParticipants([{ id: "host", name: "You (Host)" }]),
+          inviteUrl: `${window.location.origin}/?group=${groupCode ?? ""}${hostToken ? `&host=${encodeURIComponent(hostToken)}` : ""}`,
+        },
     );
 
     // Prompt for the friend's name for THIS tab unless already joined to this group.
@@ -880,7 +880,7 @@ export default function Home() {
   const stopVoice = () => {
     try {
       recognitionRef.current?.stop();
-    } catch {}
+    } catch { }
     setVoiceListening(false);
   };
 
@@ -892,12 +892,12 @@ export default function Home() {
           <div className="flex min-w-0 items-center gap-2.5 flex-shrink-0">
             <TwiggyLogo />
             <nav role="tablist" aria-label="Main views" className="ml-2 hidden items-center gap-1 sm:flex">
-                {([
-                  { id: "chat", label: "Genie chat", icon: MessageCircle },
-                  { id: "explore", label: "Explore", icon: Compass },
-                  { id: "orders", label: "Orders", icon: ShoppingBag },
-                ] as const).map((item) => {
-                  const Icon = item.icon;
+              {([
+                { id: "chat", label: "Genie chat", icon: MessageCircle },
+                { id: "explore", label: "Explore", icon: Compass },
+                { id: "orders", label: "Orders", icon: ShoppingBag },
+              ] as const).map((item) => {
+                const Icon = item.icon;
                 const active = tab === item.id;
                 return (
                   <button
@@ -1109,8 +1109,8 @@ export default function Home() {
             setSession((prev) => (prev ? { ...prev, user } : prev));
             void refresh();
           }}
-onAuthSuccess={(name, isSignup) => {
-            setAuthToast(isSignup ? "✓ Account created successfully!" : "✓ Signed in successfully!");
+          onAuthSuccess={(name, isSignup) => {
+            setAuthToast(isSignup ? " Account created successfully!" : " Signed in successfully!");
             setTimeout(() => setAuthToast(null), 3500);
           }}
           onClose={() => setShowProfileModal(false)}
@@ -3035,7 +3035,7 @@ function McpModal({ token, onClose }: { token: string; onClose: () => void }) {
   const copy = (text: string) => {
     try {
       void navigator.clipboard.writeText(text);
-    } catch {}
+    } catch { }
   };
 
   useEffect(() => {
@@ -3070,86 +3070,86 @@ function McpModal({ token, onClose }: { token: string; onClose: () => void }) {
         </div>
 
         <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4">
-        <div className="mt-1 grid grid-cols-2 gap-1 rounded-xl border border-[#EBE7E0] bg-[#F7F5F0] p-1" role="tablist" aria-label="MCP modal tabs">
-          <button
-            role="tab"
-            aria-selected={tab === "connect"}
-            onClick={() => setTab("connect")}
-            className={clsx(
-              "rounded-lg px-3 py-1.5 text-xs font-semibold transition-all",
-              tab === "connect" ? "bg-white text-ink shadow-sm" : "text-muted hover:text-ink",
-            )}
-          >
-            Connect client
-          </button>
-          <button
-            role="tab"
-            aria-selected={tab === "playground"}
-            onClick={() => setTab("playground")}
-            className={clsx(
-              "flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all",
-              tab === "playground" ? "bg-white text-ink shadow-sm" : "text-muted hover:text-ink",
-            )}
-          >
-            <FlaskConical className="size-3.5" aria-hidden />
-            Live playground
-          </button>
-        </div>
+          <div className="mt-1 grid grid-cols-2 gap-1 rounded-xl border border-[#EBE7E0] bg-[#F7F5F0] p-1" role="tablist" aria-label="MCP modal tabs">
+            <button
+              role="tab"
+              aria-selected={tab === "connect"}
+              onClick={() => setTab("connect")}
+              className={clsx(
+                "rounded-lg px-3 py-1.5 text-xs font-semibold transition-all",
+                tab === "connect" ? "bg-white text-ink shadow-sm" : "text-muted hover:text-ink",
+              )}
+            >
+              Connect client
+            </button>
+            <button
+              role="tab"
+              aria-selected={tab === "playground"}
+              onClick={() => setTab("playground")}
+              className={clsx(
+                "flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all",
+                tab === "playground" ? "bg-white text-ink shadow-sm" : "text-muted hover:text-ink",
+              )}
+            >
+              <FlaskConical className="size-3.5" aria-hidden />
+              Live playground
+            </button>
+          </div>
 
-        {tab === "playground" ? (
-          <McpPlayground token={token} />
-        ) : (
-        <div className="mt-4 space-y-4">
-          <div>
-            <p className="text-xs font-semibold text-muted uppercase tracking-wider">Endpoint</p>
-            <div className="mt-1 flex gap-2">
-              <span
-                title={MCP_ENDPOINT}
-                className="flex-1 rounded-xl border border-[#EBE7E0] bg-[#F7F5F0] px-3 py-2 text-sm font-mono mono truncate"
-              >
-                {MCP_ENDPOINT}
-              </span>
-              <button
-                onClick={() => copy(MCP_ENDPOINT)}
-                aria-label="Copy endpoint"
-                className="rounded-lg border border-[#EBE7E0] bg-white px-2.5 py-2 text-xs font-medium text-ink hover:bg-surface"
-              >
-                <Copy className="size-4" aria-hidden />
-              </button>
+          {tab === "playground" ? (
+            <McpPlayground token={token} />
+          ) : (
+            <div className="mt-4 space-y-4">
+              <div>
+                <p className="text-xs font-semibold text-muted uppercase tracking-wider">Endpoint</p>
+                <div className="mt-1 flex gap-2">
+                  <span
+                    title={MCP_ENDPOINT}
+                    className="flex-1 rounded-xl border border-[#EBE7E0] bg-[#F7F5F0] px-3 py-2 text-sm font-mono mono truncate"
+                  >
+                    {MCP_ENDPOINT}
+                  </span>
+                  <button
+                    onClick={() => copy(MCP_ENDPOINT)}
+                    aria-label="Copy endpoint"
+                    className="rounded-lg border border-[#EBE7E0] bg-white px-2.5 py-2 text-xs font-medium text-ink hover:bg-surface"
+                  >
+                    <Copy className="size-4" aria-hidden />
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <p className="text-xs font-semibold text-muted uppercase tracking-wider">Bearer token</p>
+                <div className="mt-1 flex gap-2">
+                  <span
+                    title={token}
+                    className="flex-1 rounded-xl border border-[#EBE7E0] bg-[#F7F5F0] px-3 py-2 text-sm font-mono mono truncate"
+                  >
+                    {token}
+                  </span>
+                  <button
+                    onClick={() => copy(token)}
+                    aria-label="Copy bearer token"
+                    className="rounded-lg border border-[#EBE7E0] bg-white px-2.5 py-2 text-xs font-medium text-ink hover:bg-surface"
+                  >
+                    <Copy className="size-4" aria-hidden />
+                  </button>
+                </div>
+                <p className="mt-1 text-xs text-muted">Add as `Authorization: Bearer &lt;token&gt;` on every request.</p>
+              </div>
+
+              <div>
+                <p className="text-xs font-semibold text-muted uppercase tracking-wider">Cursor (.cursor/mcp.json)</p>
+                <ConfigBlock label="Cursor" config={cursorConfig} onCopy={() => copy(cursorConfig)} />
+              </div>
+
+              <div>
+                <p className="text-xs font-semibold text-muted uppercase tracking-wider">Claude Desktop</p>
+                <ConfigBlock label="Claude Desktop" config={claudeConfig} onCopy={() => copy(claudeConfig)} />
+              </div>
             </div>
-          </div>
-
-          <div>
-            <p className="text-xs font-semibold text-muted uppercase tracking-wider">Bearer token</p>
-            <div className="mt-1 flex gap-2">
-              <span
-                title={token}
-                className="flex-1 rounded-xl border border-[#EBE7E0] bg-[#F7F5F0] px-3 py-2 text-sm font-mono mono truncate"
-              >
-                {token}
-              </span>
-              <button
-                onClick={() => copy(token)}
-                aria-label="Copy bearer token"
-                className="rounded-lg border border-[#EBE7E0] bg-white px-2.5 py-2 text-xs font-medium text-ink hover:bg-surface"
-              >
-                <Copy className="size-4" aria-hidden />
-              </button>
-            </div>
-            <p className="mt-1 text-xs text-muted">Add as `Authorization: Bearer &lt;token&gt;` on every request.</p>
-          </div>
-
-          <div>
-            <p className="text-xs font-semibold text-muted uppercase tracking-wider">Cursor (.cursor/mcp.json)</p>
-            <ConfigBlock label="Cursor" config={cursorConfig} onCopy={() => copy(cursorConfig)} />
-          </div>
-
-          <div>
-            <p className="text-xs font-semibold text-muted uppercase tracking-wider">Claude Desktop</p>
-            <ConfigBlock label="Claude Desktop" config={claudeConfig} onCopy={() => copy(claudeConfig)} />
-          </div>
-        </div>
-        )}
+          )}
         </div>
       </div>
     </div>
