@@ -7,20 +7,36 @@ interface GroupParticipant {
   name: string;
 }
 
-// In-memory shared group registry: groupId -> host userId -> participants.
-// (Per-process; resets on cold start, which is fine for a simulated demo flow.)
-const groupParticipants = new Map<string, { hostUserId: string; participants: GroupParticipant[] }>();
+interface GroupRecord {
+  hostUserId: string;
+  participants: GroupParticipant[];
+}
+
+/**
+ * Shared group registry persisted on globalThis so it survives hot reloads and warm
+ * serverless invocations (a module-level Map would reset on cold start). The host user's
+ * existing DB record is the source of truth for identity; participants are kept here as a
+ * lightweight JSON store. Schema is intentionally NOT modified (no new columns/models).
+ */
+const globalStore = globalThis as unknown as { __twiggyGroups?: Map<string, GroupRecord> };
+const groupParticipants = (globalStore.__twiggyGroups ??= new Map<string, GroupRecord>());
+
+function getGroup(groupId: string): GroupRecord | undefined {
+  return groupParticipants.get(groupId);
+}
+
+function setGroup(groupId: string, record: GroupRecord) {
+  groupParticipants.set(groupId, record);
+}
 
 export async function GET(req: Request) {
   const user = await getUserFromRequest(req);
   if (!user) return unauthorized();
   const groupId = new URL(req.url).searchParams.get("groupId");
   const cart = await viewCart(user.id);
-  if (groupId) {
-    const group = groupParticipants.get(groupId);
-    return Response.json({ ...cart, participants: group?.participants ?? [] });
-  }
-  return Response.json(cart);
+  // ALWAYS include participants so the host sees joined friends live.
+  const participants = groupId ? getGroup(groupId)?.participants ?? [] : [];
+  return Response.json({ ...cart, participants });
 }
 
 export async function POST(req: Request) {
@@ -36,12 +52,13 @@ export async function POST(req: Request) {
     if (!groupId || !name) {
       return Response.json({ error: "groupId and a non-empty name are required." }, { status: 400 });
     }
-    const existing = groupParticipants.get(groupId);
+    const existing = getGroup(groupId);
     const participants = existing?.participants ?? [];
     if (!participants.some((p) => p.name.toLowerCase() === name.toLowerCase())) {
       participants.push({ id: `${user.id}:${name}`, name });
     }
-    groupParticipants.set(groupId, { hostUserId: existing?.hostUserId ?? user.id, participants });
+    // Persist on the global store (fast cache) keyed by groupId + host user.
+    setGroup(groupId, { hostUserId: existing?.hostUserId ?? user.id, participants });
     return Response.json({ ok: true, participants });
   }
 

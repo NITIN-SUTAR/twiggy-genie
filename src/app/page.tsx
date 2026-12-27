@@ -381,6 +381,13 @@ export default function Home() {
     return () => clearInterval(timer);
   }, [hasActiveOrder, refresh]);
 
+  // Host: auto-poll the shared group every 3s so a joined friend's name appears live.
+  useEffect(() => {
+    if (!groupOrder.active) return;
+    const timer = setInterval(() => void syncGroupParticipants(), 3000);
+    return () => clearInterval(timer);
+  }, [groupOrder.active]);
+
   async function switchToDemo(demoToken: string) {
     await stop();
     startSession(await loginDemo(demoToken));
@@ -1100,6 +1107,10 @@ export default function Home() {
           onSaved={(user) => {
             setSession((prev) => (prev ? { ...prev, user } : prev));
             void refresh();
+          }}
+          onAuthSuccess={(name, isSignup) => {
+            setToast(isSignup ? `✓ Account created successfully as ${name}!` : `✓ Signed in successfully as ${name}!`);
+            setTimeout(() => setToast(null), 3500);
           }}
           onClose={() => setShowProfileModal(false)}
         />
@@ -3343,6 +3354,7 @@ interface ProfileDialogProps {
   onSwitchDemo: (token: string) => Promise<void>;
   onLogin: (session: Session) => Promise<void>;
   onSaved: (user: Profile) => void;
+  onAuthSuccess: (name: string, isSignup: boolean) => void;
   onClose: () => void;
 }
 
@@ -3351,6 +3363,7 @@ function ProfileDialog({
   onSwitchDemo,
   onLogin,
   onSaved,
+  onAuthSuccess,
   onClose,
 }: ProfileDialogProps) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -3485,7 +3498,9 @@ function ProfileDialog({
             busy={busy}
             onSubmit={(body) =>
               run(async () => {
-                await onLogin(await api<Session>(`/api/auth/${tab}`, undefined, { method: "POST", body }));
+                const next = await api<Session>(`/api/auth/${tab}`, undefined, { method: "POST", body });
+                await onLogin(next);
+                onAuthSuccess(next.user.name ?? "there", tab === "signup");
                 if (tab === "signup") openTab("edit");
                 else dialog.current?.close();
               })
