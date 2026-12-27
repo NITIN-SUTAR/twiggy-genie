@@ -3542,7 +3542,9 @@ function ProfileForm({
     const form = new FormData(event.currentTarget);
     onSubmit({
       diet,
-      allergens: [...allergens, ...other.split(",")].map((a) => a.trim()).filter(Boolean),
+      allergens: [...allergens, ...other.split(",")]
+        .map((a) => a.trim().toLowerCase())
+        .filter(Boolean),
       city: String(form.get("city")),
       budget: Number(form.get("budget")),
       address: String(form.get("address")),

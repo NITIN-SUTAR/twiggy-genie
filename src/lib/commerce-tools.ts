@@ -155,7 +155,17 @@ export const isRuleError = (message: string) => /^[A-Z]+(?:_[A-Z]+)+: /.test(mes
 /** Database errors contain query and connection details, so only our own messages are shown. */
 export function toPublicMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
-  if (isRuleError(message)) return message;
+  if (isRuleError(message)) {
+    // Make the cart-restaurant conflict actionable for the LLM so it can ask before failing.
+    if (/^CART_CONFLICT: /.test(message)) {
+      return (
+        "CART_CONFLICT: Your cart currently has items from another restaurant. " +
+        "Tell the user which restaurant is currently in their cart and ask if they'd like to clear it first " +
+        "or add items from that restaurant instead."
+      );
+    }
+    return message;
+  }
   console.error(error);
   // Never surface a raw INTERNAL_ERROR string to the model/user: return a clear,
   // actionable message so the assistant always knows how to recover.
