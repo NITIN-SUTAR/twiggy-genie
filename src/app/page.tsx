@@ -248,6 +248,7 @@ export default function Home() {
   const [exploreFilter, setExploreFilter] = useState<ExploreFilter>("all");
   const [restaurantLoading, setRestaurantLoading] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [authToast, setAuthToast] = useState<string | null>(null);
   const [cityMenuOpen, setCityMenuOpen] = useState(false);
 
   // Client-only values computed during render based on mount state.
@@ -1108,9 +1109,9 @@ export default function Home() {
             setSession((prev) => (prev ? { ...prev, user } : prev));
             void refresh();
           }}
-          onAuthSuccess={(name, isSignup) => {
-            setToast(isSignup ? `✓ Account created successfully as ${name}!` : `✓ Signed in successfully as ${name}!`);
-            setTimeout(() => setToast(null), 3500);
+onAuthSuccess={(name, isSignup) => {
+            setAuthToast(isSignup ? "✓ Account created successfully!" : "✓ Signed in successfully!");
+            setTimeout(() => setAuthToast(null), 3500);
           }}
           onClose={() => setShowProfileModal(false)}
         />
@@ -1122,6 +1123,13 @@ export default function Home() {
 
       {showJoinGroupModal && (
         <JoinGroupModal onJoin={(name) => void joinFromLink(name)} onClose={() => setShowJoinGroupModal(false)} />
+      )}
+
+      {authToast && (
+        <div className="fixed top-5 left-1/2 z-[200] -translate-x-1/2 flex items-center gap-2 rounded-full bg-emerald-600 px-5 py-2.5 text-sm font-semibold text-white shadow-xl">
+          <Check className="size-4" aria-hidden />
+          {authToast}
+        </div>
       )}
     </div>
   );
@@ -3501,8 +3509,7 @@ function ProfileDialog({
                 const next = await api<Session>(`/api/auth/${tab}`, undefined, { method: "POST", body });
                 await onLogin(next);
                 onAuthSuccess(next.user.name ?? "there", tab === "signup");
-                if (tab === "signup") openTab("edit");
-                else dialog.current?.close();
+                dialog.current?.close();
               })
             }
           />
