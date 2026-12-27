@@ -110,6 +110,45 @@ const DIET_LABELS: Record<string, string> = {
 
 const loginDemo = (token: string) => api<Session>("/api/auth/demo", undefined, { method: "POST", body: { token } });
 
+const CART_CACHE_KEY = "twiggy_cached_cart";
+const RESTAURANTS_CACHE_KEY = "twiggy_cached_restaurants";
+
+function readCartCache(): Cart | null {
+  try {
+    const raw = localStorage.getItem(CART_CACHE_KEY);
+    return raw ? (JSON.parse(raw) as Cart) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCartCache(cart: Cart | null) {
+  try {
+    if (cart) localStorage.setItem(CART_CACHE_KEY, JSON.stringify(cart));
+    else localStorage.removeItem(CART_CACHE_KEY);
+  } catch {
+    // Storage may be unavailable; caching is best-effort.
+  }
+}
+
+function readRestaurantsCache(): RestaurantHit[] {
+  try {
+    const raw = localStorage.getItem(RESTAURANTS_CACHE_KEY);
+    const parsed = raw ? (JSON.parse(raw) as RestaurantHit[]) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeRestaurantsCache(restaurants: RestaurantHit[]) {
+  try {
+    localStorage.setItem(RESTAURANTS_CACHE_KEY, JSON.stringify(restaurants));
+  } catch {
+    // Storage may be unavailable; caching is best-effort.
+  }
+}
+
 async function restoreSession(): Promise<Session> {
   const token = localStorage.getItem(TOKEN_KEY);
   if (token) {
@@ -192,6 +231,9 @@ export default function Home() {
   });
   const [friendAdding, setFriendAdding] = useState(false);
   const [joinedBanner, setJoinedBanner] = useState(false);
+  const [joinName, setJoinName] = useState("");
+  const [joinModalOpen, setJoinModalOpen] = useState(false);
+  const [pendingGroupId, setPendingGroupId] = useState<string | null>(null);
   const [friendPicks, setFriendPicks] = useState<Record<string, string>>({});
   const [copiedLink, setCopiedLink] = useState(false);
   const [refreshingCart, setRefreshingCart] = useState(false);
@@ -282,6 +324,32 @@ export default function Home() {
     [clearError, refresh, setMessages],
   );
 
+  /** Loads me/cart/orders/restaurants in parallel and caches cart+restaurants for instant re-mount. */
+  const loadInitialData = useCallback(
+    async (authToken: string) => {
+      const [meResult, cartResult, ordersResult, restaurantsResult] = await Promise.allSettled([
+        api<{ user: Profile }>("/api/me", authToken),
+        api<Cart>("/api/cart", authToken),
+        api<{ orders: Order[] }>("/api/orders", authToken),
+        api<RestaurantHit[] | { results: RestaurantHit[] }>("/api/restaurants", authToken),
+      ]);
+      if (meResult.status === "fulfilled") setSession((prev) => (prev ? { ...prev, user: meResult.value.user } : prev));
+      if (cartResult.status === "fulfilled") {
+        setCart(cartResult.value);
+        writeCartCache(cartResult.value);
+      }
+      if (ordersResult.status === "fulfilled") setOrders(ordersResult.value.orders);
+      if (restaurantsResult.status === "fulfilled") {
+        const list = Array.isArray(restaurantsResult.value)
+          ? restaurantsResult.value
+          : restaurantsResult.value.results ?? [];
+        setRestaurants(list);
+        writeRestaurantsCache(list);
+      }
+    },
+    [],
+  );
+
   // Single mount effect: populate client-only values after hydration.
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -289,7 +357,14 @@ export default function Home() {
     let ignore = false;
     restoreSession()
       .then((restored) => {
-        if (!ignore) startSession(restored);
+        if (ignore) return;
+        startSession(restored);
+        // Stale-while-revalidate: hydrate instantly from the cache, then refresh in the background.
+        const cachedCart = readCartCache();
+        const cachedRestaurants = readRestaurantsCache();
+        if (cachedCart) setCart(cachedCart);
+        if (cachedRestaurants.length > 0) setRestaurants(cachedRestaurants);
+        void loadInitialData(restored.token);
       })
       .catch((err: Error) => {
         if (!ignore) setSessionError(err.message);
@@ -297,7 +372,7 @@ export default function Home() {
     return () => {
       ignore = true;
     };
-  }, [startSession]);
+  }, [startSession, loadInitialData]);
 
   const hasActiveOrder = orders.some(isActive);
   useEffect(() => {
@@ -447,10 +522,7 @@ export default function Home() {
       if (!prev.active) {
         return {
           active: true,
-          participants: [
-            { id: "host", name: "You" },
-            { id: "priya", name: "Priya" },
-          ],
+          participants: [{ id: "host", name: "You (Host)" }],
           inviteUrl: buildGroupShareUrl(),
         };
       }
@@ -534,7 +606,7 @@ export default function Home() {
     }
   }
 
-  /** Simulate a guest adding a safe dish from the user's city, with loading + toast. */
+  /** Simulate a guest adding a safe dish, cycling through joined participants. */
   async function simulateFriendAdd() {
     if (friendAdding) return;
     setFriendAdding(true);
@@ -544,13 +616,68 @@ export default function Home() {
         setToast("Could not find a safe dish to add. Try a different city or filter.");
         return;
       }
-      await addFriendDish(picked.dishId, "Priya");
-      setToast(`Priya added “${picked.name}” from the shared cart.`);
+      const participants = groupOrder.participants.filter((p) => p.id !== "host");
+      const joiner = participants.length > 0
+        ? participants[Math.floor(Math.random() * participants.length)].name
+        : "Guest";
+      await addFriendDish(picked.dishId, joiner);
+      setToast(`${joiner} added “${picked.name}” from the shared cart.`);
     } catch {
       setToast("Could not add that dish. It may not fit the guest's diet or allergens.");
     } finally {
       setFriendAdding(false);
     }
+  }
+
+  /** Register a joiner with the shared group on the server and add them locally. */
+  async function registerJoiner(name: string, groupId: string | null) {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    if (groupId) {
+      try {
+        const res = await api<{ ok: boolean; participants?: { id: string; name: string }[] }>("/api/cart", token.current, {
+          method: "POST",
+          body: { action: "join_group", groupId, name: trimmed },
+        });
+        if (Array.isArray(res.participants)) {
+          setGroupOrder((prev) => ({
+            ...prev,
+            participants: sanitizeParticipants(res.participants!.map((p) => ({ id: p.id, name: p.name }))),
+          }));
+        }
+      } catch {
+        // Fall through to local-only registration if the server is unreachable.
+      }
+    }
+    setGroupOrder((prev) => ({
+      ...prev,
+      active: true,
+      participants: sanitizeParticipants(
+        prev.participants.some((p) => p.name.toLowerCase() === trimmed.toLowerCase())
+          ? prev.participants
+          : [...prev.participants, { id: trimmed.toLowerCase().replace(/\s+/g, "-"), name: trimmed }],
+      ),
+    }));
+    localStorage.setItem("twiggy_group_joiner_name", trimmed);
+    setJoinName("");
+  }
+
+  /** Join the shared group with a real entered name (host-side panel). */
+  function joinGroup(name: string) {
+    void registerJoiner(name, null);
+    setJoinedBanner(true);
+    setTimeout(() => setJoinedBanner(false), 6000);
+  }
+
+  /** Friend opening a shared link: register them and close the prompt. */
+  async function joinFromLink(name: string) {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    await registerJoiner(trimmed, pendingGroupId);
+    setJoinModalOpen(false);
+    setPendingGroupId(null);
+    // Refresh so the live shared cart reflects the joiner.
+    void refresh();
   }
 
   // True cross-tab shared cart: when opened from the group link, adopt the host's token,
@@ -577,18 +704,28 @@ export default function Home() {
         ? prev
         : {
             active: true,
-            participants: [
-              { id: "host", name: "You" },
-              { id: "priya", name: "Priya" },
-            ],
+            participants: sanitizeParticipants([{ id: "host", name: "You (Host)" }]),
             inviteUrl: `${window.location.origin}/?group=${groupCode ?? ""}${hostToken ? `&host=${encodeURIComponent(hostToken)}` : ""}`,
           },
     );
-    setJoinedBanner(true);
-    const id = setTimeout(() => setJoinedBanner(false), 6000);
-    // Fetch the live shared cart once the host token is in place (never before).
-    const cartId = setTimeout(() => void refresh(), 60);
-    return () => clearTimeout(cartId);
+
+    // Friend opening a shared link: prompt for their name once per session (localStorage/sessionStorage).
+    const storedJoiner = typeof window !== "undefined" ? localStorage.getItem("twiggy_group_joiner_name") : null;
+    if (groupCode && !storedJoiner) {
+      setPendingGroupId(groupCode);
+      setJoinModalOpen(true);
+    } else {
+      setJoinedBanner(true);
+      const id = setTimeout(() => setJoinedBanner(false), 6000);
+      // Fetch the live shared cart once the host token is in place (never before).
+      const cartId = setTimeout(() => void refresh(), 60);
+      return () => {
+        clearTimeout(id);
+        clearTimeout(cartId);
+      };
+    }
+    const cartId2 = setTimeout(() => void refresh(), 60);
+    return () => clearTimeout(cartId2);
   }, [mounted]);
 
   /** Copy the invite link, showing an emerald check for 2s. */
@@ -599,10 +736,60 @@ export default function Home() {
     setTimeout(() => setCopiedLink(false), 2000);
   }
 
-  /** Re-fetch the live shared cart with a spin indicator. */
+  /** Pull the shared groupId from the invite URL (?group=CODE). */
+  function currentGroupId(): string | null {
+    if (!groupOrder.inviteUrl) return null;
+    try {
+      return new URL(groupOrder.inviteUrl).searchParams.get("group");
+    } catch {
+      return null;
+    }
+  }
+
+  /** Host: sync participants from the server so a joiner's real name appears live. */
+  async function syncGroupParticipants() {
+    const groupId = currentGroupId();
+    if (!groupId) return;
+    try {
+      const data = await api<Cart & { participants?: { id: string; name: string }[] }>(
+        `/api/cart?groupId=${encodeURIComponent(groupId)}`,
+        token.current,
+      );
+      if (Array.isArray(data.participants) && data.participants.length > 0) {
+        setGroupOrder((prev) => ({
+          ...prev,
+          participants: sanitizeParticipants(data.participants!.map((p) => ({ id: p.id, name: p.name }))),
+        }));
+      }
+    } catch {
+      // Non-fatal; keep current participants.
+    }
+  }
+
+  const refreshTimer = useRef<number | null>(null);
+
+  /** Re-fetch the live cart; spins for at least 600ms on every click. */
   function refreshCart() {
     setRefreshingCart(true);
-    void refresh().finally(() => setRefreshingCart(false));
+    if (refreshTimer.current) clearTimeout(refreshTimer.current);
+    void refresh()
+      .then(() => syncGroupParticipants())
+      .finally(() => {
+        if (refreshTimer.current) clearTimeout(refreshTimer.current);
+        refreshTimer.current = window.setTimeout(() => setRefreshingCart(false), 600);
+      });
+  }
+
+  /** CartCard refresh: spins the icon for at least 600ms while reloading cart + orders. */
+  function refreshWithSpin() {
+    setRefreshingCart(true);
+    if (refreshTimer.current) clearTimeout(refreshTimer.current);
+    void refresh()
+      .then(() => syncGroupParticipants())
+      .finally(() => {
+        if (refreshTimer.current) clearTimeout(refreshTimer.current);
+        refreshTimer.current = window.setTimeout(() => setRefreshingCart(false), 600);
+      });
   }
 
   function resetFriendPicks() {
@@ -615,6 +802,17 @@ export default function Home() {
     const id = setTimeout(() => setToast(null), 2600);
     return () => clearTimeout(id);
   }, [toast]);
+
+  // Persist cart + restaurants to localStorage (post-mount only, to avoid SSR hydration mismatches).
+  useEffect(() => {
+    if (!mounted) return;
+    writeCartCache(cart);
+  }, [mounted, cart]);
+
+  useEffect(() => {
+    if (!mounted) return;
+    writeRestaurantsCache(restaurants);
+  }, [mounted, restaurants]);
 
   // City dropdown: close on outside click / Escape (client-only, after mount).
   useEffect(() => {
@@ -856,20 +1054,14 @@ export default function Home() {
                 <CartCard
                   cart={cart}
                   busy={busy}
-                  onRefresh={() => void refresh()}
+                  onRefresh={refreshWithSpin}
                   onClear={() => void runAction("/api/cart", "DELETE")}
                   onAdjust={(dishId, delta) => void adjustQuantity(dishId, delta)}
                   onReviewOrder={() => void handleSend("Preview my order")}
                   group={groupOrder}
                   onToggleGroup={toggleGroup}
-                  onAddFriendDish={addFriendDish}
-                  friendAdding={friendAdding}
-                  friendPicks={friendPicks}
-                  joinedBanner={joinedBanner}
                   copiedLink={copiedLink}
                   refreshingCart={refreshingCart}
-                  onSimulateFriend={() => void simulateFriendAdd()}
-                  onResetFriendPicks={resetFriendPicks}
                   onCopyLink={copyGroupLink}
                   onRefreshCart={refreshCart}
                 />
@@ -906,6 +1098,10 @@ export default function Home() {
 
       {mcpModalOpen && (
         <McpModal token={session?.token ?? ""} onClose={() => setMcpModalOpen(false)} />
+      )}
+
+      {joinModalOpen && (
+        <JoinGroupModal onJoin={(name) => void joinFromLink(name)} onClose={() => setJoinModalOpen(false)} />
       )}
     </div>
   );
@@ -971,6 +1167,8 @@ function EmptyHero({
     {
       name: "Paneer",
       send: "Order spicy paneer under ₹300",
+      image: "/dish-paneer.webp",
+      alt: "Paneer",
       bg: "from-[#F59E0B] via-[#EA580C] to-[#C2410C]",
       icon: ChefHat,
       svg: (
@@ -986,6 +1184,8 @@ function EmptyHero({
     {
       name: "Fried Rice",
       send: "Order veg fried rice under ₹300",
+      image: "/dish-fried-rice.webp",
+      alt: "Fried Rice",
       bg: "from-[#FBBF24] via-[#F59E0B] to-[#B45309]",
       icon: ChefHat,
       svg: (
@@ -1001,6 +1201,8 @@ function EmptyHero({
     {
       name: "Dosa",
       send: "Order masala dosa",
+      image: "/dish-dosa.webp",
+      alt: "Dosa",
       bg: "from-[#D97706] via-[#B45309] to-[#7C2D12]",
       icon: BellRing,
       svg: (
@@ -1020,6 +1222,12 @@ function EmptyHero({
       <img
         src="/hero-genie.webp"
         alt="Twiggy Genie Chef"
+        loading="eager"
+        decoding="sync"
+        onError={(event) => {
+          const target = event.currentTarget;
+          target.style.display = "none";
+        }}
         className="mx-auto mb-2 h-28 w-28 object-contain mix-blend-multiply select-none"
       />
 
@@ -1045,8 +1253,14 @@ function EmptyHero({
             onClick={() => onSuggestion({ label: pick.name, text: pick.send })}
             className="group relative aspect-square w-full overflow-hidden rounded-2xl border border-[#EBE7E0] text-left disabled:opacity-40 disabled:cursor-not-allowed"
           >
-            <span className={clsx("relative flex h-full w-full items-center justify-center bg-gradient-to-br", pick.bg)}>
-              <span className="h-full w-full transition-transform duration-300 ease-out group-hover:scale-110">{pick.svg}</span>
+            <span className="relative flex h-full w-full items-center justify-center bg-gradient-to-br">
+              <img
+                src={pick.image}
+                alt={pick.alt}
+                loading="eager"
+                decoding="sync"
+                className="h-full w-full object-cover transition-transform duration-300 ease-out group-hover:scale-110"
+              />
               <span className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/70 via-black/20 to-transparent p-2">
                 <span className="block text-white text-xs sm:text-sm font-extrabold tracking-tight drop-shadow-xs">
                   {pick.name}
@@ -1897,34 +2111,34 @@ interface GroupOrderState {
   inviteUrl: string | null;
 }
 
+/** Mock friend names from earlier versions — never allowed in live participants. */
+const MOCK_FRIEND_NAMES = new Set(["priya", "aarav"]);
+
+/** Strips any pre-filled/mock friend names so participants always start with only the host. */
+function sanitizeParticipants(participants: GroupParticipant[]): GroupParticipant[] {
+  const cleaned = participants.filter(
+    (p) => p && p.name && !MOCK_FRIEND_NAMES.has(p.name.trim().toLowerCase()),
+  );
+  // Ensure the host is present and first, as "You (Host)".
+  const host = cleaned.find((p) => p.id === "host" || p.name.toLowerCase() === "you (host)");
+  const rest = cleaned.filter((p) => p !== host);
+  return host ? [host, ...rest] : [{ id: "host", name: "You (Host)" }, ...rest];
+}
+
 function GroupOrderPanel({
   cart,
   group,
-  busy,
-  friendAdding,
-  friendPicks,
-  joinedBanner,
   copiedLink,
   refreshingCart,
   onToggleGroup,
-  onAddFriendDish,
-  onSimulateFriend,
-  onResetFriendPicks,
   onCopyLink,
   onRefreshCart,
 }: {
   cart: Cart | null;
   group: GroupOrderState;
-  busy: boolean;
-  friendAdding: boolean;
-  friendPicks: Record<string, string>;
-  joinedBanner: boolean;
   copiedLink: boolean;
   refreshingCart: boolean;
   onToggleGroup: () => void;
-  onAddFriendDish: (dishId: string, name: string) => void;
-  onSimulateFriend: () => void;
-  onResetFriendPicks: () => void;
   onCopyLink: () => void;
   onRefreshCart: () => void;
 }) {
@@ -1942,17 +2156,9 @@ function GroupOrderPanel({
 
   const total = cart?.total ?? 0;
   const split = group.participants.length > 0 ? Math.round(total / group.participants.length) : 0;
-  const pickedCount = Object.keys(friendPicks).length;
 
   return (
     <div className="mt-3 rounded-xl border border-[#FBCCD1]/60 bg-[#FDF2F2] p-3">
-      {joinedBanner && (
-        <div className="mb-2 flex items-start gap-2 rounded-lg bg-[#EA580C] px-2.5 py-2 text-[11px] font-medium text-white">
-          <Users className="mt-0.5 size-3.5 shrink-0" aria-hidden />
-          <span>Joined Group Order session — add your dishes!</span>
-        </div>
-      )}
-
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-1.5">
           <Users className="size-4 text-[#9C2B2B]" aria-hidden />
@@ -1987,15 +2193,19 @@ function GroupOrderPanel({
           </button>
           <button
             onClick={onRefreshCart}
-            aria-label="Refresh shared cart"
+            aria-label="Refresh shared cart and participants"
             className="grid size-8 shrink-0 place-items-center rounded-lg border border-[#FBCCD1]/60 bg-white text-[#9C2B2B] transition-all hover:bg-[#FBE7E7]"
           >
-            <RefreshCw className={clsx("size-3.5", refreshingCart && "animate-spin")} aria-hidden />
+            <RefreshCw className={clsx("size-3.5 transition-transform", refreshingCart && "animate-spin text-[#EA580C]")} aria-hidden />
           </button>
         </div>
       )}
 
-      <ul className="mt-2 flex flex-wrap gap-1.5">
+      <div className="mt-3 flex items-center justify-between">
+        <span className="text-[11px] font-semibold uppercase tracking-wider text-muted">Participants</span>
+        <span className="text-[11px] text-muted">{group.participants.length} joined</span>
+      </div>
+      <ul className="mt-1.5 flex flex-wrap gap-1.5">
         {group.participants.map((participant) => (
           <li
             key={participant.id}
@@ -2004,60 +2214,17 @@ function GroupOrderPanel({
               participant.id === "host" ? "bg-[#EA580C] text-white" : "bg-white text-stone-700",
             )}
           >
-            {participant.id === "host" ? "Host" : participant.name}
-            {friendPicks[participant.name] ? " ✓" : ""}
+            {participant.id === "host" ? "You (Host)" : participant.name}
           </li>
         ))}
       </ul>
 
-      <div className="mt-2 space-y-1.5">
-        {cart &&
-          cart.items.slice(0, 3).map((item) => {
-            const alreadyPicked = friendPicks["Priya"] === item.dishId;
-            return (
-              <button
-                key={`${item.dishId}-friend`}
-                disabled={busy || friendAdding}
-                onClick={() => onAddFriendDish(item.dishId, "Priya")}
-                className={clsx(
-                  "flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-[11px] transition-colors disabled:opacity-40",
-                  alreadyPicked ? "bg-emerald-50 text-emerald-800" : "bg-white text-stone-700 hover:bg-orange-50",
-                )}
-              >
-                <span className="truncate">
-                  {alreadyPicked ? "✓ Priya added" : `Priya adds “${item.name}”`}
-                </span>
-                <span className="font-mono mono">{rupees(item.lineTotal)}</span>
-              </button>
-            );
-          })}
-        <button
-          disabled={busy || friendAdding}
-          onClick={onSimulateFriend}
-          className="flex w-full items-center justify-center gap-1 rounded-lg border border-dashed border-[#FBCCD1]/60 py-1.5 text-[11px] font-medium text-[#9C2B2B] hover:bg-[#FBE7E7] disabled:opacity-40"
-        >
-          <UserPlus className={clsx("size-3.5", friendAdding && "motion-safe:animate-pulse")} aria-hidden />
-          {friendAdding ? "Priya is adding…" : "Simulate Friend Adding Dish"}
-        </button>
-        {pickedCount > 0 && (
-          <button
-            onClick={onResetFriendPicks}
-            className="w-full text-center text-[11px] font-medium text-[#9C2B2B] hover:underline"
-          >
-            Reset friend picks
-          </button>
-        )}
-      </div>
-
-      <dl className="mt-2 flex items-center justify-between border-t border-[#FBCCD1]/60 pt-2 text-sm tabular-nums">
+      <dl className="mt-3 flex items-center justify-between border-t border-[#FBCCD1]/60 pt-2 text-sm tabular-nums">
         <dt className="text-stone-700">
           Total · {group.participants.length} people
         </dt>
         <dd className="font-mono font-bold text-stone-900">{rupees(split)} each</dd>
       </dl>
-      <p className="mt-1 text-[11px] text-[#9C2B2B]">
-        Guests add dishes with their own accounts; the host pays {rupees(total)} and it splits evenly.
-      </p>
     </div>
   );
 }
@@ -2071,14 +2238,8 @@ function CartCard({
   onReviewOrder,
   group,
   onToggleGroup,
-  onAddFriendDish,
-  friendAdding,
-  friendPicks,
-  joinedBanner,
   copiedLink,
   refreshingCart,
-  onSimulateFriend,
-  onResetFriendPicks,
   onCopyLink,
   onRefreshCart,
 }: {
@@ -2090,14 +2251,8 @@ function CartCard({
   onReviewOrder: () => void;
   group: GroupOrderState;
   onToggleGroup: () => void;
-  onAddFriendDish: (dishId: string, name: string) => void;
-  friendAdding: boolean;
-  friendPicks: Record<string, string>;
-  joinedBanner: boolean;
   copiedLink: boolean;
   refreshingCart: boolean;
-  onSimulateFriend: () => void;
-  onResetFriendPicks: () => void;
   onCopyLink: () => void;
   onRefreshCart: () => void;
 }) {
@@ -2117,7 +2272,7 @@ function CartCard({
             aria-label="Refresh cart and orders"
             className="rounded-lg border border-[#EBE7E0] p-2 text-muted hover:border-[#EA580C] hover:text-stone-900 disabled:opacity-40"
           >
-            <RefreshCw className={clsx("size-4", busy && "motion-safe:animate-spin")} aria-hidden />
+            <RefreshCw className={clsx("h-3.5 w-3.5 transition-transform", refreshingCart ? "animate-spin text-[#EA580C]" : "")} aria-hidden />
           </button>
         </div>
       </div>
@@ -2129,7 +2284,13 @@ function CartCard({
           <img
             src="/empty-cart-bag.webp"
             alt="Empty cart bag"
-            className="mx-auto my-2 h-28 w-28 object-contain mix-blend-multiply select-none"
+            loading="eager"
+            decoding="sync"
+            onError={(event) => {
+              const target = event.currentTarget;
+              target.style.display = "none";
+            }}
+            className="mx-auto my-2 h-28 w-28 rounded-2xl bg-white/80 object-contain p-1 select-none"
           />
           <p className="font-bold text-stone-900">Your cart is empty</p>
           <p className="text-sm text-muted">Ask Genie for a recommendation or explore nearby restaurants.</p>
@@ -2203,16 +2364,9 @@ function CartCard({
           <GroupOrderPanel
             cart={cart}
             group={group}
-            busy={busy}
-            friendAdding={friendAdding}
-            friendPicks={friendPicks}
-            joinedBanner={joinedBanner}
             copiedLink={copiedLink}
             refreshingCart={refreshingCart}
             onToggleGroup={onToggleGroup}
-            onAddFriendDish={onAddFriendDish}
-            onSimulateFriend={onSimulateFriend}
-            onResetFriendPicks={onResetFriendPicks}
             onCopyLink={onCopyLink}
             onRefreshCart={onRefreshCart}
           />
@@ -2733,6 +2887,57 @@ function ProgressBar({ status }: { status: string }) {
           </li>
         ))}
       </ol>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Join Group Order modal (friend opening a shared link)               */
+/* ------------------------------------------------------------------ */
+
+function JoinGroupModal({ onJoin, onClose }: { onJoin: (name: string) => void; onClose: () => void }) {
+  const [name, setName] = useState("");
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    inputRef.current?.focus();
+  }, []);
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/40 backdrop-blur-md p-4" onClick={onClose}>
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Join group order"
+        onClick={(event) => event.stopPropagation()}
+        className="w-full max-w-sm rounded-2xl border border-[#EBE7E0] bg-white/90 p-5 shadow-sm backdrop-blur-md"
+      >
+        <h2 className="text-stone-900 text-base font-bold tracking-tight">You&apos;re invited to a Group Order!</h2>
+        <p className="mt-1 text-sm text-muted">Enter your name so the host and group know who joined.</p>
+        <form
+          className="mt-3 space-y-2.5"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (name.trim()) onJoin(name);
+          }}
+        >
+          <input
+            ref={inputRef}
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            placeholder="Enter your name (e.g. Rahul, Sneha)..."
+            aria-label="Your name"
+            className="w-full rounded-xl border border-[#E5E0D8] bg-white px-3 py-2 text-sm text-ink placeholder:text-stone-400 focus:border-[#EA580C] focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={!name.trim()}
+            className="inline-flex h-10 w-full items-center justify-center rounded-xl bg-[#EA580C] px-4 text-sm font-semibold text-white transition-all hover:bg-[#C2410C] active:scale-95 disabled:opacity-40"
+          >
+            Join Group
+          </button>
+        </form>
+      </div>
     </div>
   );
 }
