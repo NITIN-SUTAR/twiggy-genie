@@ -232,12 +232,12 @@ export default function Home() {
   const [friendAdding, setFriendAdding] = useState(false);
   const [joinedBanner, setJoinedBanner] = useState(false);
   const [joinName, setJoinName] = useState("");
-  const [joinModalOpen, setJoinModalOpen] = useState(false);
+  const [showJoinGroupModal, setShowJoinGroupModal] = useState(false);
   const [pendingGroupId, setPendingGroupId] = useState<string | null>(null);
   const [friendPicks, setFriendPicks] = useState<Record<string, string>>({});
   const [copiedLink, setCopiedLink] = useState(false);
   const [refreshingCart, setRefreshingCart] = useState(false);
-  const [dialogOpen, setDialogOpen] = useState(false);
+  const [showProfileModal, setShowProfileModal] = useState(false);
   const [mcpModalOpen, setMcpModalOpen] = useState(false);
   const [voiceListening, setVoiceListening] = useState(false);
   const [voiceTranscript, setVoiceTranscript] = useState("");
@@ -672,16 +672,19 @@ export default function Home() {
   /** Friend opening a shared link: register them and close the prompt. */
   async function joinFromLink(name: string) {
     const trimmed = name.trim();
-    if (!trimmed) return;
-    await registerJoiner(trimmed, pendingGroupId);
-    setJoinModalOpen(false);
+    const groupId = pendingGroupId;
+    if (!trimmed || !groupId) return;
+    await registerJoiner(trimmed, groupId);
+    // Mark this tab as joined for this specific group so we don't re-prompt.
+    sessionStorage.setItem(`twiggy_joined_${groupId}`, trimmed);
+    setShowJoinGroupModal(false);
     setPendingGroupId(null);
     // Refresh so the live shared cart reflects the joiner.
     void refresh();
   }
 
-  // True cross-tab shared cart: when opened from the group link, adopt the host's token,
-  // activate group mode, and fetch the live shared cart so it shows the host's exact items.
+  // Shared group link (?group=...&host=...): adopt the host token immediately, activate
+  // group mode, and prompt for the friend's name once per tab unless already joined.
   useEffect(() => {
     if (!mounted) return;
     const params = new URLSearchParams(window.location.search);
@@ -689,6 +692,7 @@ export default function Home() {
     const hostToken = params.get("host");
     if (!groupCode && !hostToken) return;
 
+    // Adopt the host's token regardless of prior sign-in / demo / guest state.
     if (hostToken) {
       token.current = hostToken;
       localStorage.setItem(TOKEN_KEY, hostToken);
@@ -709,11 +713,12 @@ export default function Home() {
           },
     );
 
-    // Friend opening a shared link: prompt for their name once per session (localStorage/sessionStorage).
-    const storedJoiner = typeof window !== "undefined" ? localStorage.getItem("twiggy_group_joiner_name") : null;
-    if (groupCode && !storedJoiner) {
+    // Prompt for the friend's name for THIS tab unless already joined to this group.
+    const joinKey = `twiggy_joined_${groupCode ?? ""}`;
+    const alreadyJoined = typeof window !== "undefined" && sessionStorage.getItem(joinKey);
+    if (groupCode && !alreadyJoined) {
       setPendingGroupId(groupCode);
-      setJoinModalOpen(true);
+      setShowJoinGroupModal(true);
     } else {
       setJoinedBanner(true);
       const id = setTimeout(() => setJoinedBanner(false), 6000);
@@ -958,10 +963,13 @@ export default function Home() {
               MCP <code className="mono text-xs">/mcp</code>
             </button>
             <button
-              onClick={() => setDialogOpen(true)}
-              disabled={!session}
+              onClick={() => {
+                setCityMenuOpen(false);
+                setMcpModalOpen(false);
+                setShowProfileModal(true);
+              }}
               aria-label="Profile / Sign in"
-              className="flex items-center gap-1.5 rounded-full bg-[#EA580C] px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition-all duration-150 hover:bg-[#C2410C] active:scale-95 disabled:opacity-40"
+              className="flex items-center gap-1.5 rounded-full bg-[#EA580C] px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition-all duration-150 hover:bg-[#C2410C] active:scale-95"
             >
               <UserCog className="size-3.5" aria-hidden />
               <span className="hidden sm:inline">{session ? "Profile / Edit" : "Sign in"}</span>
@@ -1032,6 +1040,7 @@ export default function Home() {
                       onConfirmOrder={() => void handleSend("Yes, please confirm and place the order")}
                       onDeclineOrder={() => void handleSend("Not now, let's change something")}
                       mounted={mounted}
+                      allergens={session?.user.allergens ?? []}
                     />
                   )}
                 </div>
@@ -1065,7 +1074,7 @@ export default function Home() {
                   onCopyLink={copyGroupLink}
                   onRefreshCart={refreshCart}
                 />
-                {session && <PreferencesCard user={session.user} onEdit={() => setDialogOpen(true)} />}
+                {session && <PreferencesCard user={session.user} onEdit={() => setShowProfileModal(true)} />}
                 {orders.some(isActive) && (
                   <OrderTracker
                     orders={orders}
@@ -1080,7 +1089,7 @@ export default function Home() {
         </main>
       )}
 
-      {dialogOpen && session && (
+      {showProfileModal && (
         <ProfileDialog
           session={session}
           onSwitchDemo={switchToDemo}
@@ -1089,10 +1098,10 @@ export default function Home() {
             startSession(next);
           }}
           onSaved={(user) => {
-            setSession({ ...session, user });
+            setSession((prev) => (prev ? { ...prev, user } : prev));
             void refresh();
           }}
-          onClose={() => setDialogOpen(false)}
+          onClose={() => setShowProfileModal(false)}
         />
       )}
 
@@ -1100,8 +1109,8 @@ export default function Home() {
         <McpModal token={session?.token ?? ""} onClose={() => setMcpModalOpen(false)} />
       )}
 
-      {joinModalOpen && (
-        <JoinGroupModal onJoin={(name) => void joinFromLink(name)} onClose={() => setJoinModalOpen(false)} />
+      {showJoinGroupModal && (
+        <JoinGroupModal onJoin={(name) => void joinFromLink(name)} onClose={() => setShowJoinGroupModal(false)} />
       )}
     </div>
   );
@@ -1301,6 +1310,7 @@ function ChatMessages({
   onConfirmOrder,
   onDeclineOrder,
   mounted,
+  allergens,
 }: {
   messages: UIMessage[];
   status: ChatStatus;
@@ -1311,6 +1321,7 @@ function ChatMessages({
   onConfirmOrder: () => void;
   onDeclineOrder: () => void;
   mounted: boolean;
+  allergens?: string[];
 }) {
   const scroller = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -1360,6 +1371,7 @@ function ChatMessages({
             onConfirmOrder={onConfirmOrder}
             onDeclineOrder={onDeclineOrder}
             mounted={mounted}
+            allergens={allergens}
           />
         ))}
 
@@ -1727,6 +1739,7 @@ function Message({
   onConfirmOrder,
   onDeclineOrder,
   mounted,
+  allergens,
 }: {
   message: UIMessage;
   onRetryLast: () => void;
@@ -1734,6 +1747,7 @@ function Message({
   onConfirmOrder: () => void;
   onDeclineOrder: () => void;
   mounted: boolean;
+  allergens?: string[];
 }) {
   const text = message.parts.filter(isTextUIPart).map((part) => part.text).join("\n\n");
   const tools = message.parts.filter(isToolUIPart);
@@ -1760,7 +1774,7 @@ function Message({
           {hasText && <AssistantContent text={text} />}
           <SpeakerButton text={stripMarkdown(text)} />
         </div>
-        {tools.length > 0 && <ToolTrace parts={tools} />}
+        {tools.length > 0 && <ToolTrace parts={tools} allergens={allergens} />}
         {preview && (
           <PreviewTicket data={preview} budget={budget ?? 0} onConfirm={onConfirmOrder} onDecline={onDeclineOrder} mounted={mounted} />
         )}
@@ -1802,8 +1816,33 @@ function getToolSummary(part: ToolPart): string {
   return name;
 }
 
-function traceStatus(part: ToolPart): { label: string; className: string } {
+/** True when a search_restaurants query contains an active allergen and returned zero results. */
+function isAllergenBlockedSearch(part: ToolPart, allergens: string[]): boolean {
+  if (getToolName(part) !== "search_restaurants") return false;
+  if (part.state !== "output-available") return false;
+  const input = (part.input ?? {}) as Record<string, unknown>;
+  const query = typeof input.query === "string" ? input.query.toLowerCase() : "";
+  if (!query) return false;
+  const matched = allergens.some((allergen) => {
+    const a = allergen.trim().toLowerCase();
+    return a.length > 0 && query.includes(a);
+  });
+  if (!matched) return false;
+  const output = part.output as unknown;
+  if (Array.isArray(output)) return output.length === 0;
+  if (output && typeof output === "object") {
+    const results = (output as { results?: unknown }).results;
+    if (Array.isArray(results)) return results.length === 0;
+  }
+  return false;
+}
+
+function traceStatus(part: ToolPart, allergens: string[] = []): { label: string; className: string } {
   if (part.state === "output-available") {
+    // An allergen-matching search that returned zero results is a safety filter, not a pass.
+    if (isAllergenBlockedSearch(part, allergens)) {
+      return { label: "GUARDRAIL BLOCKED (Allergen Filtered)", className: "bg-rose-50 text-rose-700 border-rose-200" };
+    }
     return { label: "GUARDRAIL PASSED", className: "bg-safe-bg text-safe border-safe/20" };
   }
   if (part.state !== "output-error") {
@@ -1814,7 +1853,7 @@ function traceStatus(part: ToolPart): { label: string; className: string } {
     : { label: "FAILED", className: "bg-[#FDF6EC] text-[#9C4A0C] border-[#F3D9B4]/50" };
 }
 
-function ToolTrace({ parts }: { parts: ToolPart[] }) {
+function ToolTrace({ parts, allergens }: { parts: ToolPart[]; allergens?: string[] }) {
   const hasPreview = parts.some((part) => getToolName(part) === "preview_order" && part.state === "output-available");
   return (
     <div className="space-y-1.5 mt-2">
@@ -1826,14 +1865,14 @@ function ToolTrace({ parts }: { parts: ToolPart[] }) {
         </span>
       </h3>
       {parts.map((part) => (
-        <TraceCard key={part.toolCallId} part={part} />
+        <TraceCard key={part.toolCallId} part={part} allergens={allergens} />
       ))}
     </div>
   );
 }
 
-function TraceCard({ part }: { part: ToolPart }) {
-  const { label, className } = traceStatus(part);
+function TraceCard({ part, allergens }: { part: ToolPart; allergens?: string[] }) {
+  const { label, className } = traceStatus(part, allergens ?? []);
   const failed = part.state === "output-error";
 
   return (
@@ -2904,7 +2943,7 @@ function JoinGroupModal({ onJoin, onClose }: { onJoin: (name: string) => void; o
   }, []);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/40 backdrop-blur-md p-4" onClick={onClose}>
+    <div className="fixed inset-0 z-[110] bg-stone-900/45 backdrop-blur-md flex items-center justify-center p-4" onClick={onClose}>
       <div
         role="dialog"
         aria-modal="true"
@@ -3300,7 +3339,7 @@ const TABS = { demo: "Demo profiles", edit: "Edit profile", signup: "Sign Up", l
 type Tab = keyof typeof TABS;
 
 interface ProfileDialogProps {
-  session: Session;
+  session: Session | null;
   onSwitchDemo: (token: string) => Promise<void>;
   onLogin: (session: Session) => Promise<void>;
   onSaved: (user: Profile) => void;
@@ -3340,7 +3379,7 @@ function ProfileDialog({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/40 backdrop-blur-md p-4 transition-opacity" onClick={onClose}>
+    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-stone-900/40 backdrop-blur-md p-4 transition-opacity" onClick={onClose}>
       <dialog
         ref={dialog}
         aria-label="Switch or edit profile"
@@ -3392,7 +3431,7 @@ function ProfileDialog({
               <li key={demo.token}>
                 <button
                   disabled={busy}
-                  aria-pressed={demo.token === session.token}
+                  aria-pressed={!!session && demo.token === session.token}
                   onClick={() =>
                     run(async () => {
                       await onSwitchDemo(demo.token);
@@ -3401,7 +3440,7 @@ function ProfileDialog({
                   }
                   className={clsx(
                     "w-full rounded-xl border px-4 py-3 text-left transition-all duration-150 hover:border-[#EA580C] active:scale-[0.99] disabled:opacity-40",
-                    demo.token === session.token ? "border-[#EA580C] bg-orange-50/60" : "border-[#EBE7E0] bg-white hover:bg-orange-50/60",
+                    !!session && demo.token === session.token ? "border-[#EA580C] bg-orange-50/60" : "border-[#EBE7E0] bg-white hover:bg-orange-50/60",
                   )}
                 >
                   <span className="block font-medium text-ink">
@@ -3416,23 +3455,28 @@ function ProfileDialog({
           </ul>
         )}
 
-        {tab === "edit" && (
-          <ProfileForm
-            key={session.token}
-            user={session.user}
-            busy={busy}
-            onSubmit={(profile) =>
-              run(async () => {
-                const { user } = await api<{ user: Profile }>("/api/me", session.token, {
-                  method: "PATCH",
-                  body: profile,
-                });
-                onSaved(user);
-                dialog.current?.close();
-              })
-            }
-          />
-        )}
+        {tab === "edit" &&
+          (session ? (
+            <ProfileForm
+              key={session.token}
+              user={session.user}
+              busy={busy}
+              onSubmit={(profile) =>
+                run(async () => {
+                  const { user } = await api<{ user: Profile }>("/api/me", session.token, {
+                    method: "PATCH",
+                    body: profile,
+                  });
+                  onSaved(user);
+                  dialog.current?.close();
+                })
+              }
+            />
+          ) : (
+            <div className="rounded-xl border border-[#EBE7E0] bg-white p-4 text-sm text-stone-600">
+              Sign in or pick a demo profile to edit your preferences.
+            </div>
+          ))}
 
         {(tab === "signup" || tab === "login") && (
           <AccountForm
